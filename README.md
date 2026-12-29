@@ -109,6 +109,8 @@ site2.example.com {
   - 成功查询但数据库无数据时，也缓存空结果并遵循相同 TTL；查询错误不缓存
 
 - 更新策略
+  - 启动时优先读取本地数据库缓存。缓存缺失或无法打开时，从配置的数据源重新加载
+  - HTTP 下载通过数据库校验后才替换缓存。定时更新失败时继续使用原有数据库
   - 默认每 24 小时检查更新（`interval 24h` 可调整）
   - 远端 HEAD 返回 Last-Modified 时：与本地文件 mtime 比较，变新则更新
   - 远端缺少 Last-Modified 时：按 `interval` 与本地 mtime 判断是否需要刷新
@@ -163,6 +165,7 @@ province.example.com {
 ## GeoCity 说明
 
 - 双栈：支持 IPv4 与 IPv6，自动按 IP 版本选择对应数据库
+- 启动时分别校验 IPv4 和 IPv6 数据库。缓存缺失或校验失败时从对应数据源恢复。任一库可用即可启动，未加载成功的 HTTP 源会在下一次更新时重试
 - 数据源：支持 HTTP URL 或本地文件（分别配置 v4/v6 源）
 - 更新：默认每 24h 检查 HTTP 源是否更新，缺少 Last-Modified 时按 `interval` 回退判断
 - 缓存：默认启用（TTL 5m，容量 10000），可 `cache off` 关闭

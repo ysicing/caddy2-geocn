@@ -1,7 +1,9 @@
 package geocn
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -10,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,13 +33,170 @@ func fixturePath(t *testing.T, name string) string {
 
 func copyTestFile(t *testing.T, src, dst string) {
 	t.Helper()
-	if err := copyFile(src, dst); err != nil {
+	data, err := os.ReadFile(filepath.Clean(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cacheLocalDatabase(dst, data); err != nil {
 		t.Fatalf("copy file: %v", err)
 	}
 }
 
 func newTestContext() caddy.Context {
 	return caddy.Context{Context: context.Background()}
+}
+
+func checkCacheRecovery(t *testing.T, fixture, cache string, load, update func() error) {
+	t.Helper()
+	if err := os.WriteFile(cache, []byte("invalid database"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := load(); err == nil {
+		t.Fatal("accepted an empty download during recovery")
+	}
+	if err := load(); err != nil {
+		t.Fatalf("recover cache: %v", err)
+	}
+	if err := load(); err != nil {
+		t.Fatalf("reuse cache: %v", err)
+	}
+	if err := update(); err == nil {
+		t.Fatal("accepted an invalid update")
+	}
+	want, err := os.ReadFile(filepath.Clean(fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Clean(cache))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("cache differs from the valid download")
+	}
+	files, err := os.ReadDir(filepath.Dir(cache))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected only the database in cache directory, got %v, err=%v", files, err)
+	}
+}
+
+func newDatabaseServer(t *testing.T, fixture string) *httptest.Server {
+	t.Helper()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 首次恢复返回空内容，第二次恢复成功，后续更新再次返回空内容。
+		if requests.Add(1) == 2 {
+			http.ServeFile(w, r, fixture)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(func() {
+		server.Close()
+		if got := requests.Load(); got != 3 {
+			t.Errorf("expected two recovery attempts and one update request, got %d", got)
+		}
+	})
+	return server
+}
+
+func TestGeoCNCacheRecovery(t *testing.T) {
+	fixture := fixturePath(t, "Country.mmdb")
+	server := newDatabaseServer(t, fixture)
+	app := &GeoCNApp{
+		Source:     server.URL,
+		localFile:  filepath.Join(t.TempDir(), "Country.mmdb"),
+		ctx:        newTestContext(),
+		lock:       new(sync.RWMutex),
+		logger:     zap.NewNop(),
+		httpClient: server.Client(),
+	}
+	defer app.Cleanup()
+	checkCacheRecovery(t, fixture, app.localFile, app.loadDatabase, app.updateGeoFile)
+	if _, err := app.dbReader.Country(netip.MustParseAddr("1.1.1.1")); err != nil {
+		t.Fatalf("reader after failed update: %v", err)
+	}
+}
+
+func TestGeoCityCacheRecovery(t *testing.T) {
+	for _, version := range []*xdb.Version{xdb.IPv4, xdb.IPv6} {
+		t.Run(version.Name, func(t *testing.T) {
+			filename, ip := "ip2region_v4.xdb", "1.1.1.1"
+			if version == xdb.IPv6 {
+				filename, ip = "ip2region_v6.xdb", "2400:3200::1"
+			}
+			fixture := fixturePath(t, filename)
+			server := newDatabaseServer(t, fixture)
+			cache := filepath.Join(t.TempDir(), filename)
+			app := &GeoCityApp{
+				ctx:        newTestContext(),
+				lock:       new(sync.RWMutex),
+				logger:     zap.NewNop(),
+				httpClient: server.Client(),
+			}
+			var searcher *xdb.Searcher
+			load := func() error {
+				return app.loadDatabase(server.URL, cache, version, &searcher)
+			}
+			update := func() error {
+				return app.updateDatabase(server.URL, cache, version, &searcher)
+			}
+			checkCacheRecovery(t, fixture, cache, load, update)
+			defer searcher.Close()
+			if _, err := searcher.Search(ip); err != nil {
+				t.Fatalf("searcher after failed update: %v", err)
+			}
+		})
+	}
+}
+
+func TestGeoCityRetryMissingSearcher(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "ipv4.xdb")
+	if err := os.WriteFile(cache, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixture := fixturePath(t, "ip2region_v4.xdb")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, fixture)
+	}))
+	defer server.Close()
+	app := &GeoCityApp{
+		IPv4Source:    server.URL,
+		localIPv4File: cache,
+		ctx:           newTestContext(),
+		lock:          new(sync.RWMutex),
+		logger:        zap.NewNop(),
+		httpClient:    server.Client(),
+	}
+	defer app.Cleanup()
+	app.tryUpdateSource(app.IPv4Source, cache, xdb.IPv4, &app.searcherIPv4)
+	if app.searcherIPv4 == nil {
+		t.Fatal("a newer but corrupt cache prevented recovery")
+	}
+}
+
+func TestRejectInvalidXDB(t *testing.T) {
+	data, err := os.ReadFile(fixturePath(t, "ip2region_v4.xdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	header, err := xdb.LoadHeaderFromBuff(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reject := func(name string, version *xdb.Version, content []byte) {
+		t.Helper()
+		if err := validateXDB(version, content); err == nil {
+			t.Errorf("accepted %s", name)
+		}
+	}
+	reject("wrong IP version", xdb.IPv6, data)
+	reject("truncated segment", xdb.IPv4, data[:len(data)-1])
+	badVector := bytes.Clone(data)
+	binary.LittleEndian.PutUint32(badVector[xdb.HeaderInfoLength:], ^uint32(0))
+	reject("invalid vector pointer", xdb.IPv4, badVector)
+	binary.LittleEndian.PutUint32(data[int(header.StartIndexPtr)+xdb.IPv4.SegmentIndexSize-4:], ^uint32(0))
+	reject("invalid region pointer", xdb.IPv4, data)
 }
 
 func TestGeoCNAppUpdateGeoFileReplacesReader(t *testing.T) {
@@ -115,7 +275,9 @@ func TestGeoCNAppUpdateGeoFileReplacesReader(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		app.dbReader.Close()
+		if err := app.dbReader.Close(); err != nil {
+			t.Error(err)
+		}
 	})
 }
 
@@ -160,8 +322,8 @@ func TestGeoCityUpdateDatabaseReplacesSearcher(t *testing.T) {
 		},
 	}
 
-	if err := module.updateDatabaseIPv4(); err != nil {
-		t.Fatalf("updateDatabaseIPv4 failed: %v", err)
+	if err := module.updateDatabase(module.IPv4Source, module.localIPv4File, xdb.IPv4, &module.searcherIPv4); err != nil {
+		t.Fatalf("updateDatabase failed: %v", err)
 	}
 
 	if module.searcherIPv4 == nil {
@@ -243,7 +405,7 @@ func TestDownloadFileRejectsInvalidTLS(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 
-	err := downloadFile(ctx, client, tlsSrv.URL, target)
+	_, err := downloadToTemp(ctx, client, tlsSrv.URL, target)
 	if err == nil {
 		t.Fatalf("expected TLS download to fail due to self-signed certificate")
 	}

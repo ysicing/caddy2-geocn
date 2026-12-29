@@ -1,6 +1,7 @@
 package geocn
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -37,89 +38,54 @@ func isHTTPSource(source string) bool {
 	return strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://")
 }
 
-// copyFile copies a file from src to dst.
-func copyFile(src, dst string) error {
-	sourceFile, err := os.Open(src)
+// 本地源可能在校验后被替换，缓存必须写入与内存查询器相同的字节。
+func cacheLocalDatabase(dst string, data []byte) error {
+	tempFile, err := writeTempFile(dst, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
-	defer sourceFile.Close()
-
-	destFile, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	defer destFile.Close()
-
-	if _, err = io.Copy(destFile, sourceFile); err != nil {
-		os.Remove(dst)
-		return err
-	}
-	if err = destFile.Sync(); err != nil {
-		os.Remove(dst)
-		return err
-	}
-	return nil
+	defer os.Remove(tempFile)
+	return os.Rename(tempFile, dst)
 }
 
-// downloadFile downloads a file from remoteURL to localFile using the provided HTTP client.
-// It downloads to a unique temporary file first, then atomically moves it to the target location.
-func downloadFile(ctx context.Context, client *http.Client, remoteURL, localFile string) error {
-	// Check if file already exists
-	if _, err := os.Stat(localFile); err == nil {
-		return nil
-	}
-
+// 启动恢复和定时更新可能重叠。各自下载到同目录的独立文件，由调用方校验后替换缓存或清理。
+func downloadToTemp(ctx context.Context, client *http.Client, remoteURL, localFile string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, remoteURL, nil)
 	if err != nil {
-		return fmt.Errorf("creating request: %w", err)
+		return "", fmt.Errorf("creating request: %w", err)
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("downloading: %w", err)
+		return "", fmt.Errorf("downloading: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status code %d for %s", resp.StatusCode, remoteURL)
+		return "", fmt.Errorf("unexpected status code %d for %s", resp.StatusCode, remoteURL)
 	}
 
-	// Create unique temporary file in the same directory to ensure atomic rename works
+	return writeTempFile(localFile, resp.Body)
+}
+
+func writeTempFile(localFile string, src io.Reader) (string, error) {
 	dir := filepath.Dir(localFile)
 	out, err := os.CreateTemp(dir, filepath.Base(localFile)+".download.*")
 	if err != nil {
-		return fmt.Errorf("creating temp file: %w", err)
+		return "", fmt.Errorf("creating temp file: %w", err)
 	}
 	tempFile := out.Name()
-
-	defer func() {
-		// On any failure path, clean up the temp file.
-		// os.Remove is safe to call even if the file was already renamed.
-		os.Remove(tempFile)
-	}()
-
-	if _, err = io.Copy(out, resp.Body); err != nil {
-		out.Close()
-		return fmt.Errorf("writing file: %w", err)
+	if _, err = io.Copy(out, src); err == nil {
+		err = out.Sync()
 	}
-
-	if err = out.Sync(); err != nil {
-		out.Close()
-		return fmt.Errorf("syncing file: %w", err)
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
 	}
-
-	// Close before rename to release the file handle
-	if err = out.Close(); err != nil {
-		return fmt.Errorf("closing temp file: %w", err)
+	if err != nil {
+		_ = os.Remove(tempFile)
+		return "", fmt.Errorf("writing temporary database: %w", err)
 	}
-
-	// Atomically move to target location
-	if err = os.Rename(tempFile, localFile); err != nil {
-		return fmt.Errorf("moving file: %w", err)
-	}
-
-	return nil
+	return tempFile, nil
 }
 
 // checkRemoteUpdate checks if a remote file needs to be updated based on Last-Modified header.

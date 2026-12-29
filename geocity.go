@@ -1,6 +1,7 @@
 package geocn
 
 import (
+	"encoding/binary"
 	"fmt"
 	"net/http"
 	"net/netip"
@@ -215,126 +216,132 @@ func (app *GeoCityApp) Cleanup() error {
 // openXDBFromFile loads an xdb file entirely into memory and returns a Searcher.
 // This avoids holding file handles open, which prevents os.Rename failures on Windows.
 func openXDBFromFile(version *xdb.Version, path string) (*xdb.Searcher, error) {
-	data, err := xdb.LoadContentFromFile(path)
+	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
+		return nil, err
+	}
+	return openXDB(version, data)
+}
+
+func openXDB(version *xdb.Version, data []byte) (*xdb.Searcher, error) {
+	if err := validateXDB(version, data); err != nil {
 		return nil, err
 	}
 	return xdb.NewWithBuffer(version, data)
 }
 
+// NewWithBuffer 直接接受字节，查询时才按文件内的指针切片。发布查询器前检查所有可访问的边界。
+func validateXDB(version *xdb.Version, data []byte) error {
+	header, err := xdb.LoadHeaderFromBuff(data)
+	if err != nil {
+		return fmt.Errorf("read xdb header: %w", err)
+	}
+	actual, err := xdb.VersionFromHeader(header)
+	if err != nil {
+		return fmt.Errorf("read xdb version: %w", err)
+	}
+	if actual != version {
+		return fmt.Errorf("expected %s database, got %s", version.Name, actual.Name)
+	}
+	if header.IndexPolicy != xdb.VectorIndexPolicy || (header.Version == xdb.Structure30 && header.RuntimePtrBytes != 4) {
+		return fmt.Errorf("unsupported xdb index format")
+	}
+
+	const dataStart = xdb.HeaderInfoLength + xdb.VectorIndexRows*xdb.VectorIndexCols*xdb.VectorIndexSize
+	first, last := int(header.StartIndexPtr), int(header.EndIndexPtr)
+	step := version.SegmentIndexSize
+	if first < dataStart || last < first || last > len(data)-step || (last-first)%step != 0 {
+		return fmt.Errorf("invalid xdb segment range %d..%d", first, last)
+	}
+	for pos := xdb.HeaderInfoLength; pos < dataStart; pos += xdb.VectorIndexSize {
+		start := int(binary.LittleEndian.Uint32(data[pos:]))
+		end := int(binary.LittleEndian.Uint32(data[pos+4:]))
+		if start == 0 && end == 0 {
+			continue
+		}
+		// 上游生成的最后一个向量允许结束指针指向最后一条记录之后。
+		if pos == dataStart-xdb.VectorIndexSize && end == last+step && end == len(data) {
+			end = last
+		}
+		if start < first || end < start || end > last || (start-first)%step != 0 || (end-first)%step != 0 {
+			return fmt.Errorf("invalid xdb vector at offset %d", pos)
+		}
+	}
+	// 每条段索引的末尾是地区数据长度（2 字节）和偏移（4 字节）。
+	for pos := first; pos <= last; pos += step {
+		length := int(binary.LittleEndian.Uint16(data[pos+step-6:]))
+		offset := int(binary.LittleEndian.Uint32(data[pos+step-4:]))
+		if length > 0 && (offset < dataStart || offset > first-length) {
+			return fmt.Errorf("invalid xdb region at segment offset %d", pos)
+		}
+	}
+	return nil
+}
+
 func (app *GeoCityApp) loadDatabase(source, cacheFile string, version *xdb.Version, searcher **xdb.Searcher) error {
-	if s, err := openXDBFromFile(version, cacheFile); err == nil {
-		app.lock.Lock()
-		oldSearcher := *searcher
-		*searcher = s
-		app.lock.Unlock()
-		if oldSearcher != nil {
-			oldSearcher.Close()
-		}
-		app.logger.Debug("loaded database from cache",
-			zap.String("cache", cacheFile),
-			zap.String("source", source))
-		return nil
-	}
-
-	if isHTTPSource(source) {
-		ctx, cancel := getContextWithTimeout(app.ctx, app.Timeout)
-		defer cancel()
-		if err := downloadFile(ctx, app.httpClient, source, cacheFile); err != nil {
-			return fmt.Errorf("download from %s: %w", source, err)
-		}
-	} else {
-		if _, err := os.Stat(source); err != nil {
-			return fmt.Errorf("local file not found: %w", err)
-		}
-		if err := copyFile(source, cacheFile); err != nil {
-			app.logger.Debug("failed to copy database to cache, using source directly",
-				zap.String("source", source),
-				zap.Error(err))
-			// Update struct field when using source directly
-			if version == xdb.IPv4 {
-				app.localIPv4File = source
-			} else {
-				app.localIPv6File = source
-			}
-			cacheFile = source
-		}
-	}
-
 	s, err := openXDBFromFile(version, cacheFile)
 	if err != nil {
-		return fmt.Errorf("load database: %w", err)
+		return app.updateDatabase(source, cacheFile, version, searcher)
 	}
-	app.lock.Lock()
-	oldSearcher := *searcher
-	*searcher = s
-	app.lock.Unlock()
-	if oldSearcher != nil {
-		oldSearcher.Close()
-	}
-
-	app.logger.Info("loaded database",
-		zap.String("source", source),
-		zap.String("cache", cacheFile))
+	app.replaceSearcher(searcher, s)
+	app.logger.Debug("loaded database from cache",
+		zap.String("cache", cacheFile),
+		zap.String("source", source))
 	return nil
 }
 
-func (app *GeoCityApp) updateDatabase(source, localFile string, version *xdb.Version, searcher **xdb.Searcher, label string) error {
-	if !isHTTPSource(source) {
-		return app.loadDatabase(source, localFile, version, searcher)
+func (app *GeoCityApp) replaceSearcher(searcher **xdb.Searcher, next *xdb.Searcher) {
+	app.lock.Lock()
+	oldSearcher := *searcher
+	*searcher = next
+	app.lock.Unlock()
+
+	if oldSearcher != nil {
+		oldSearcher.Close()
 	}
+}
 
-	tempFile := localFile + ".temp"
-	// Remove stale temp file from a previous failed update to avoid downloadFile skipping
-	os.Remove(tempFile)
-
-	ctx, cancel := getContextWithTimeout(app.ctx, app.Timeout)
-	defer cancel()
-
-	if err := downloadFile(ctx, app.httpClient, source, tempFile); err != nil {
-		if rmErr := os.Remove(tempFile); rmErr != nil {
-			app.logger.Debug("failed to remove temp file", zap.String("file", tempFile), zap.Error(rmErr))
+func (app *GeoCityApp) updateDatabase(source, localFile string, version *xdb.Version, searcher **xdb.Searcher) error {
+	path := source
+	remote := isHTTPSource(source)
+	if remote {
+		ctx, cancel := getContextWithTimeout(app.ctx, app.Timeout)
+		defer cancel()
+		tempFile, err := downloadToTemp(ctx, app.httpClient, source, localFile)
+		if err != nil {
+			return fmt.Errorf("download %s database failed: %w", version.Name, err)
 		}
-		return fmt.Errorf("download %s database failed: %w", label, err)
+		defer os.Remove(tempFile)
+		path = tempFile
 	}
 
-	// Validate by loading into memory — no file handle held after this
-	tempSearcher, err := openXDBFromFile(version, tempFile)
+	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
-		if rmErr := os.Remove(tempFile); rmErr != nil {
-			app.logger.Debug("failed to remove temp file", zap.String("file", tempFile), zap.Error(rmErr))
+		return fmt.Errorf("read %s database: %w", version.Name, err)
+	}
+	s, err := openXDB(version, data)
+	if err != nil {
+		return fmt.Errorf("invalid %s database file: %w", version.Name, err)
+	}
+	if remote {
+		if err := os.Rename(path, localFile); err != nil {
+			s.Close()
+			return fmt.Errorf("replace %s database file failed: %w", version.Name, err)
 		}
-		return fmt.Errorf("invalid %s database file: %w", label, err)
-	}
-
-	if err := os.Rename(tempFile, localFile); err != nil {
-		tempSearcher.Close()
-		if rmErr := os.Remove(tempFile); rmErr != nil {
-			app.logger.Debug("failed to remove temp file", zap.String("file", tempFile), zap.Error(rmErr))
+	} else if err := cacheLocalDatabase(localFile, data); err != nil {
+		app.logger.Debug("failed to copy database to cache, using source directly",
+			zap.String("source", source), zap.Error(err))
+		if version == xdb.IPv4 {
+			app.localIPv4File = source
+		} else {
+			app.localIPv6File = source
 		}
-		return fmt.Errorf("replace %s database file failed: %w", label, err)
+		localFile = source
 	}
 
-	// Swap the already-loaded searcher directly — no need to re-open from file
-	app.lock.Lock()
-	oldSearcher := *searcher
-	*searcher = tempSearcher
-	app.lock.Unlock()
-
-	if oldSearcher != nil {
-		oldSearcher.Close()
-	}
-
-	app.logger.Info(label+" database updated successfully", zap.String("file", localFile))
+	app.replaceSearcher(searcher, s)
+	app.logger.Info(version.Name+" database updated successfully", zap.String("file", localFile))
 	return nil
-}
-
-func (app *GeoCityApp) updateDatabaseIPv4() error {
-	return app.updateDatabase(app.IPv4Source, app.localIPv4File, xdb.IPv4, &app.searcherIPv4, "IPv4")
-}
-
-func (app *GeoCityApp) updateDatabaseIPv6() error {
-	return app.updateDatabase(app.IPv6Source, app.localIPv6File, xdb.IPv6, &app.searcherIPv6, "IPv6")
 }
 
 func (app *GeoCityApp) periodicUpdate() {
@@ -344,31 +351,37 @@ func (app *GeoCityApp) periodicUpdate() {
 	for {
 		select {
 		case <-ticker.C:
-			app.tryUpdateSource(app.IPv4Source, app.localIPv4File, app.updateDatabaseIPv4, "IPv4")
-			app.tryUpdateSource(app.IPv6Source, app.localIPv6File, app.updateDatabaseIPv6, "IPv6")
+			app.tryUpdateSource(app.IPv4Source, app.localIPv4File, xdb.IPv4, &app.searcherIPv4)
+			app.tryUpdateSource(app.IPv6Source, app.localIPv6File, xdb.IPv6, &app.searcherIPv6)
 		case <-app.ctx.Done():
 			return
 		}
 	}
 }
 
-func (app *GeoCityApp) tryUpdateSource(source, localFile string, updateFn func() error, label string) {
-	if source == "" || !isHTTPSource(source) {
+func (app *GeoCityApp) tryUpdateSource(source, localFile string, version *xdb.Version, searcher **xdb.Searcher) {
+	if !isHTTPSource(source) {
 		return
 	}
 
-	ctx, cancel := getContextWithTimeout(app.ctx, app.Timeout)
-	defer cancel()
-
-	ok, err := checkRemoteUpdate(ctx, app.httpClient, source, localFile, time.Duration(app.Interval))
-	if err != nil {
-		app.logger.Warn("check "+label+" update failed", zap.Error(err))
-		return
-	}
-	if ok {
-		if err := updateFn(); err != nil {
-			app.logger.Error("update "+label+" database failed", zap.Error(err))
+	// 单栈启动后，另一份损坏缓存的修改时间不能阻止重试。
+	app.lock.RLock()
+	loaded := *searcher != nil
+	app.lock.RUnlock()
+	if loaded {
+		ctx, cancel := getContextWithTimeout(app.ctx, app.Timeout)
+		defer cancel()
+		ok, err := checkRemoteUpdate(ctx, app.httpClient, source, localFile, time.Duration(app.Interval))
+		if err != nil {
+			app.logger.Warn("check "+version.Name+" update failed", zap.Error(err))
+			return
 		}
+		if !ok {
+			return
+		}
+	}
+	if err := app.updateDatabase(source, localFile, version, searcher); err != nil {
+		app.logger.Error("update "+version.Name+" database failed", zap.Error(err))
 	}
 }
 

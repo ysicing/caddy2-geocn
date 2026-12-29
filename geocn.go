@@ -155,7 +155,7 @@ func (app *GeoCNApp) Provision(ctx caddy.Context) error {
 // openGeoIPFromFile loads a mmdb file entirely into memory and returns a Reader.
 // This avoids holding file handles open, which prevents os.Rename failures on Windows.
 func openGeoIPFromFile(path string) (*geoip2.Reader, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		return nil, err
 	}
@@ -163,55 +163,28 @@ func openGeoIPFromFile(path string) (*geoip2.Reader, error) {
 }
 
 func (app *GeoCNApp) loadDatabase() error {
-	if reader, err := openGeoIPFromFile(app.localFile); err == nil {
-		app.lock.Lock()
-		oldReader := app.dbReader
-		app.dbReader = reader
-		app.lock.Unlock()
-		if oldReader != nil {
-			oldReader.Close()
-		}
-		app.logger.Debug("loaded database from cache",
-			zap.String("cache", app.localFile),
-			zap.String("source", app.Source))
-		return nil
-	}
-
-	if isHTTPSource(app.Source) {
-		ctx, cancel := getContextWithTimeout(app.ctx, app.Timeout)
-		defer cancel()
-		if err := downloadFile(ctx, app.httpClient, app.Source, app.localFile); err != nil {
-			return fmt.Errorf("download from %s: %w", app.Source, err)
-		}
-	} else {
-		if _, err := os.Stat(app.Source); err != nil {
-			return fmt.Errorf("local file not found: %w", err)
-		}
-		if err := copyFile(app.Source, app.localFile); err != nil {
-			app.logger.Debug("failed to copy database to cache, using source directly",
-				zap.String("source", app.Source),
-				zap.Error(err))
-			app.localFile = app.Source
-		}
-	}
-
 	reader, err := openGeoIPFromFile(app.localFile)
 	if err != nil {
-		return fmt.Errorf("open database: %w", err)
+		return app.updateGeoFile()
 	}
+	app.replaceReader(reader)
+	app.logger.Debug("loaded database from cache",
+		zap.String("cache", app.localFile),
+		zap.String("source", app.Source))
+	return nil
+}
 
+func (app *GeoCNApp) replaceReader(reader *geoip2.Reader) {
 	app.lock.Lock()
 	oldReader := app.dbReader
 	app.dbReader = reader
 	app.lock.Unlock()
-	if oldReader != nil {
-		oldReader.Close()
-	}
 
-	app.logger.Info("loaded database",
-		zap.String("source", app.Source),
-		zap.String("cache", app.localFile))
-	return nil
+	if oldReader != nil {
+		if err := oldReader.Close(); err != nil {
+			app.logger.Warn("close previous GeoIP database", zap.Error(err))
+		}
+	}
 }
 
 func (app *GeoCNApp) checkNeedUpdate() (bool, error) {
@@ -225,51 +198,39 @@ func (app *GeoCNApp) checkNeedUpdate() (bool, error) {
 }
 
 func (app *GeoCNApp) updateGeoFile() error {
-	if !isHTTPSource(app.Source) {
-		return app.loadDatabase()
-	}
-
-	tempFile := app.localFile + ".temp"
-	// Remove stale temp file from a previous failed update to avoid downloadFile skipping
-	os.Remove(tempFile)
-
-	ctx, cancel := getContextWithTimeout(app.ctx, app.Timeout)
-	defer cancel()
-
-	if err := downloadFile(ctx, app.httpClient, app.Source, tempFile); err != nil {
-		if rmErr := os.Remove(tempFile); rmErr != nil {
-			app.logger.Debug("failed to remove temp file", zap.String("file", tempFile), zap.Error(rmErr))
+	path := app.Source
+	remote := isHTTPSource(app.Source)
+	if remote {
+		ctx, cancel := getContextWithTimeout(app.ctx, app.Timeout)
+		defer cancel()
+		tempFile, err := downloadToTemp(ctx, app.httpClient, app.Source, app.localFile)
+		if err != nil {
+			return fmt.Errorf("download from %s: %w", app.Source, err)
 		}
-		return fmt.Errorf("download failed: %w", err)
+		defer os.Remove(tempFile)
+		path = tempFile
 	}
 
-	// Validate by loading into memory — no file handle held after this
-	tempReader, err := openGeoIPFromFile(tempFile)
+	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
-		if rmErr := os.Remove(tempFile); rmErr != nil {
-			app.logger.Debug("failed to remove temp file", zap.String("file", tempFile), zap.Error(rmErr))
+		return fmt.Errorf("read database: %w", err)
+	}
+	reader, err := geoip2.OpenBytes(data)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	if remote {
+		if err := os.Rename(path, app.localFile); err != nil {
+			_ = reader.Close()
+			return fmt.Errorf("replace database file failed: %w", err)
 		}
-		return fmt.Errorf("invalid database file: %w", err)
+	} else if err := cacheLocalDatabase(app.localFile, data); err != nil {
+		app.logger.Debug("failed to copy database to cache, using source directly",
+			zap.String("source", app.Source), zap.Error(err))
+		app.localFile = app.Source
 	}
 
-	if err := os.Rename(tempFile, app.localFile); err != nil {
-		tempReader.Close()
-		if rmErr := os.Remove(tempFile); rmErr != nil {
-			app.logger.Debug("failed to remove temp file", zap.String("file", tempFile), zap.Error(rmErr))
-		}
-		return fmt.Errorf("replace database file failed: %w", err)
-	}
-
-	// Swap the already-loaded reader directly — no need to re-open from file
-	app.lock.Lock()
-	oldReader := app.dbReader
-	app.dbReader = tempReader
-	app.lock.Unlock()
-
-	if oldReader != nil {
-		oldReader.Close()
-	}
-
+	app.replaceReader(reader)
 	app.logger.Info("GeoIP database updated successfully", zap.String("file", app.localFile))
 	return nil
 }
