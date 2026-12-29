@@ -99,7 +99,7 @@ site2.example.com {
 }
 ```
 
-### 缓存与更新
+### 缓存与更新（GeoCN 和 GeoCity）
 
 - 默认缓存
   - 开启：默认启用
@@ -107,13 +107,19 @@ site2.example.com {
   - 容量：10000（`cache size 10000` 可调整）
   - 关闭：Caddyfile 中使用 `cache off`，或 JSON 使用 `enable_cache: false`
   - 成功查询但数据库无数据时，也缓存空结果并遵循相同 TTL；查询错误不缓存
+  - 数据库更新成功后立即清空对应插件的查询缓存
 
 - 更新策略
-  - 启动时优先读取本地数据库缓存。缓存缺失或无法打开时，从配置的数据源重新加载
-  - HTTP 下载通过数据库校验后才替换缓存。定时更新失败时继续使用原有数据库
-  - 默认每 24 小时检查更新（`interval 24h` 可调整）
-  - 远端 HEAD 返回 Last-Modified 时：与本地文件 mtime 比较，变新则更新
-  - 远端缺少 Last-Modified 时：按 `interval` 与本地 mtime 判断是否需要刷新
+  - 首次加载期间，使用该匹配器的请求会等待初始化完成。请求取消时结束等待，启动失败时向 Caddy 返回错误
+  - 本地源须为普通文件，启动时直接读取。替换文件后需重启或强制重新加载配置。HTTP(S) 地址须包含主机名，指定端口时范围为 1–65535
+  - HTTP 源按完整 URL 分开缓存。首次升级时，若下载失败且该类数据库尚无按 URL 保存的缓存，可临时使用校验通过的旧版缓存。迁移成功后再换源，下载失败时将停止回退到旧版缓存
+  - HTTP 下载通过数据库校验后才替换缓存。GeoCN 要求 MMDB 支持国家查询，GeoCity 要求 XDB 与对应的 IP 版本一致
+  - 每个 HTTP 数据库在同目录的 `<缓存文件名>.json` 中记录远端版本和上次成功检查时间。默认每 24 小时检查一次（`interval 24h` 可调整），重载后延续原有进度，已到期时在后台立即检查
+  - 检查时将 HEAD 响应与上次下载的 GET 响应比较，优先比较 `ETag`，其次比较 `Last-Modified`。版本变化、缺少可比较的版本信息或 HEAD 返回 405、501 时重新下载
+  - 定时检查失败时继续使用原库，经过一个 `interval` 再试。失败时间仅在进程内共享。重试时优先加载磁盘上已恢复的有效缓存，GeoCity 的 IPv4、IPv6 分别重试
+  - 热重载时，旧请求仍可查询内存数据库。使用同一缓存文件的新旧实例共享正在进行的检查和下载，最后一个实例退出时才取消任务
+
+Caddyfile 中的 `interval`、`timeout`、`cache ttl` 和 `cache size` 必须为正值，容量为整数。`cache off` 需单独使用。JSON 配置中，以上字段省略或为零时采用默认值，负值会导致校验失败。
 
 ### GeoCity - 省市地区控制
 
@@ -144,7 +150,7 @@ city.example.com {
     }
 }
 
-# 禁止特定省份访问（使用 not 匹配器）
+# 禁止特定省份访问
 province.example.com {
     @blocked {
         geocity {
@@ -167,12 +173,12 @@ province.example.com {
 - 双栈：支持 IPv4 与 IPv6，自动按 IP 版本选择对应数据库
 - 启动时分别校验 IPv4 和 IPv6 数据库。缓存缺失或校验失败时从对应数据源恢复。任一库可用即可启动，未加载成功的 HTTP 源会在下一次更新时重试
 - 数据源：支持 HTTP URL 或本地文件（分别配置 v4/v6 源）
-- 更新：默认每 24h 检查 HTTP 源是否更新，缺少 Last-Modified 时按 `interval` 回退判断
+- 更新：IPv4 和 IPv6 独立检查各自的 HTTP 源，沿用上述缓存与更新策略
 - 缓存：默认启用（TTL 5m，容量 10000），可 `cache off` 关闭
 - IP 获取：优先使用 Caddy 的 `ClientIPVarKey`（需配置 `trusted_proxies`），回退到 `RemoteAddr`
 
 配置项：
-- `regions`：地区关键词列表，多个关键词为 OR 关系；用 `+` 连接表示 AND（如 `"河北+联通"` 表示同时包含河北和联通）
+- `regions`：地区关键词列表，多个关键词为 OR 关系；用 `+` 连接表示 AND（如 `"河北+联通"` 表示同时包含河北和联通）。每个关键词至少包含一个有效片段，`""` 和 `"++"` 会导致校验失败，`"+河北++联通+"` 仍然有效
 - `ipv4_source`：IPv4 数据库源（HTTP URL 或本地文件）
 - `ipv6_source`：IPv6 数据库源（HTTP URL 或本地文件）
 - `interval`：更新检查间隔（默认 `24h`，仅对 HTTP 源生效）
@@ -207,7 +213,7 @@ geocity {
 }
 ```
 
-- 精确匹配省份+运营商（AND 关系，用 `+` 连接）：
+- 同时匹配省份和运营商（AND 关系，用 `+` 连接）：
 ```caddyfile
 geocity {
     regions "河北+联通"
@@ -234,7 +240,7 @@ geocity {
 - 私有/环回/链路本地/未指定/组播地址会被跳过
 - 非中国 IP 返回 false（不匹配）
 - 本地文件作为数据源时不参与定期更新；HTTP 源才会根据 `interval` 检查更新
-- 首次运行会自动下载数据库到 `{caddy_data_dir}/geocity/ipv4.xdb` 与 `{caddy_data_dir}/geocity/ipv6.xdb`
+- HTTP 数据库缓存在 `{caddy_data_dir}/geocity/` 中，文件名为 `<URL摘要>-ipv4.xdb` 和 `<URL摘要>-ipv6.xdb`
 
 ## 反向代理配置
 

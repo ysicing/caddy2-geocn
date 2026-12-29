@@ -1,6 +1,7 @@
 package geocn
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/netip"
@@ -48,12 +49,14 @@ type GeoCNApp struct {
 	CacheTTL     caddy.Duration `json:"cache_ttl,omitempty"`
 	CacheMaxSize int            `json:"cache_max_size,omitempty"`
 
-	ctx        caddy.Context
+	startup    databaseStartup
+	updates    databaseUpdates
 	lock       *sync.RWMutex
 	dbReader   *geoip2.Reader
 	logger     *zap.Logger
 	cache      *ipCache
 	localFile  string
+	loaded     os.FileInfo
 	httpClient *http.Client
 }
 
@@ -85,14 +88,9 @@ func (GeoCN) CaddyModule() caddy.ModuleInfo {
 	}
 }
 
-func (app *GeoCNApp) Start() error {
-	// Create cache directory in Start() to avoid side effects during caddy validate
-	caddyDir := caddy.AppDataDir()
-	cacheDir := filepath.Join(caddyDir, "geocn")
-	if err := os.MkdirAll(cacheDir, 0750); err != nil {
-		return fmt.Errorf("failed to create cache directory: %w", err)
-	}
-	app.localFile = filepath.Join(cacheDir, "Country.mmdb")
+func (app *GeoCNApp) Start() (err error) {
+	defer func() { app.startup.finish(err) }()
+	app.localFile = databasePath(app.Source, "geocn", "Country.mmdb")
 
 	if app.EnableCache != nil && *app.EnableCache {
 		app.cache = newIPCache(app.CacheMaxSize, time.Duration(app.CacheTTL))
@@ -104,18 +102,22 @@ func (app *GeoCNApp) Start() error {
 
 	// Only start background goroutines after all error checks pass
 	if app.cache != nil {
-		go app.cache.Cleanup(app.ctx)
+		app.updates.wg.Go(func() { app.cache.Cleanup(app.updates.ctx) })
 	}
-	go app.periodicUpdate()
+	if isHTTPSource(app.Source) {
+		app.updates.watch(app.database(), time.Duration(app.Interval), app.tryUpdate, app.logger)
+	}
 	return nil
 }
 
 func (app *GeoCNApp) Stop() error {
+	app.updates.stop()
 	return nil
 }
 
 func (app *GeoCNApp) Provision(ctx caddy.Context) error {
-	app.ctx = ctx
+	app.updates.init(ctx.Context)
+	app.startup.done = make(chan struct{})
 	app.lock = new(sync.RWMutex)
 	app.logger = ctx.Logger()
 
@@ -134,7 +136,7 @@ func (app *GeoCNApp) Provision(ctx caddy.Context) error {
 	}
 
 	if *app.EnableCache {
-		if app.CacheMaxSize <= 0 {
+		if app.CacheMaxSize == 0 {
 			app.CacheMaxSize = 10000
 		}
 		if app.CacheTTL == 0 {
@@ -159,25 +161,46 @@ func openGeoIPFromFile(path string) (*geoip2.Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return geoip2.OpenBytes(data)
+	reader, err := geoip2.OpenBytes(data)
+	if err != nil {
+		return nil, err
+	}
+	// OpenBytes 也接受 ASN 等数据库。只验证查询能力，允许探测地址没有记录。
+	if _, err := reader.Country(netip.IPv4Unspecified()); err != nil {
+		_ = reader.Close()
+		return nil, fmt.Errorf("database does not support country lookup: %w", err)
+	}
+	return reader, nil
+}
+
+func (app *GeoCNApp) database() databaseFile {
+	return databaseFile{
+		path:   app.localFile,
+		loaded: &app.loaded,
+		load: func(path string) error {
+			reader, err := openGeoIPFromFile(path)
+			if err != nil {
+				return err
+			}
+			app.replaceReader(reader)
+			return nil
+		},
+	}
 }
 
 func (app *GeoCNApp) loadDatabase() error {
-	reader, err := openGeoIPFromFile(app.localFile)
-	if err != nil {
-		return app.updateGeoFile()
-	}
-	app.replaceReader(reader)
-	app.logger.Debug("loaded database from cache",
-		zap.String("cache", app.localFile),
-		zap.String("source", app.Source))
-	return nil
+	return app.database().start(app.updates.ctx, app.Source, "Country.mmdb", func() error {
+		return app.updateGeoFile(app.updates.ctx)
+	}, app.logger)
 }
 
 func (app *GeoCNApp) replaceReader(reader *geoip2.Reader) {
 	app.lock.Lock()
 	oldReader := app.dbReader
 	app.dbReader = reader
+	if app.cache != nil {
+		app.cache.clear()
+	}
 	app.lock.Unlock()
 
 	if oldReader != nil {
@@ -187,97 +210,56 @@ func (app *GeoCNApp) replaceReader(reader *geoip2.Reader) {
 	}
 }
 
-func (app *GeoCNApp) checkNeedUpdate() (bool, error) {
+func (app *GeoCNApp) checkNeedUpdate(ctx context.Context) (bool, error) {
 	if !isHTTPSource(app.Source) {
 		return false, nil
 	}
-
-	ctx, cancel := getContextWithTimeout(app.ctx, app.Timeout)
-	defer cancel()
-	return checkRemoteUpdate(ctx, app.httpClient, app.Source, app.localFile, time.Duration(app.Interval))
+	return app.database().needsUpdate(ctx, app.httpClient, app.Source)
 }
 
-func (app *GeoCNApp) updateGeoFile() error {
-	path := app.Source
-	remote := isHTTPSource(app.Source)
-	if remote {
-		ctx, cancel := getContextWithTimeout(app.ctx, app.Timeout)
-		defer cancel()
-		tempFile, err := downloadToTemp(ctx, app.httpClient, app.Source, app.localFile)
-		if err != nil {
-			return fmt.Errorf("download from %s: %w", app.Source, err)
-		}
-		defer os.Remove(tempFile)
-		path = tempFile
-	}
-
-	data, err := os.ReadFile(filepath.Clean(path))
+func (app *GeoCNApp) updateGeoFile(ctx context.Context) error {
+	path, remote, err := downloadToTemp(ctx, app.httpClient, app.Source, app.localFile)
 	if err != nil {
-		return fmt.Errorf("read database: %w", err)
+		return fmt.Errorf("download GeoIP database: %w", err)
 	}
-	reader, err := geoip2.OpenBytes(data)
+	defer os.Remove(path)
+
+	reader, err := openGeoIPFromFile(path)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}
-	if remote {
-		if err := os.Rename(path, app.localFile); err != nil {
-			_ = reader.Close()
-			return fmt.Errorf("replace database file failed: %w", err)
-		}
-	} else if err := cacheLocalDatabase(app.localFile, data); err != nil {
-		app.logger.Debug("failed to copy database to cache, using source directly",
-			zap.String("source", app.Source), zap.Error(err))
-		app.localFile = app.Source
+	if err := os.Rename(path, app.localFile); err != nil {
+		_ = reader.Close()
+		return fmt.Errorf("replace database file failed: %w", err)
 	}
 
+	recordDownload(app.localFile, remote, &app.loaded, app.logger)
 	app.replaceReader(reader)
 	app.logger.Info("GeoIP database updated successfully", zap.String("file", app.localFile))
 	return nil
 }
 
-func (app *GeoCNApp) periodicUpdate() {
-	ticker := time.NewTicker(time.Duration(app.Interval))
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			if ok, err := app.checkNeedUpdate(); err != nil {
-				app.logger.Warn("check update failed", zap.Error(err))
-			} else if ok {
-				if err := app.updateGeoFile(); err != nil {
-					app.logger.Error("update database failed", zap.Error(err))
-				}
-			}
-		case <-app.ctx.Done():
-			return
-		}
+func (app *GeoCNApp) tryUpdate(ctx context.Context) error {
+	needed, err := app.checkNeedUpdate(ctx)
+	if err != nil || !needed {
+		return err
 	}
+	return app.updateGeoFile(ctx)
 }
 
 // Validate implements caddy.Validator.
 func (app *GeoCNApp) Validate() error {
-	if app.Interval <= 0 {
-		return fmt.Errorf("geocn: interval must be positive")
+	if err := validateSettings(app.Interval, app.Timeout, app.CacheTTL, app.CacheMaxSize); err != nil {
+		return fmt.Errorf("geocn: %w", err)
 	}
-	if app.Source != "" && !isHTTPSource(app.Source) {
-		if _, err := os.Stat(app.Source); err != nil {
-			return fmt.Errorf("geocn: source file not found: %s", app.Source)
-		}
+	if err := validateSource(app.Source); err != nil {
+		return fmt.Errorf("geocn: source: %w", err)
 	}
 	return nil
 }
 
 func (app *GeoCNApp) Cleanup() error {
-	app.lock.Lock()
-	defer app.lock.Unlock()
-
-	if app.dbReader != nil {
-		err := app.dbReader.Close()
-		app.dbReader = nil
-		return err
-	}
-	return nil
+	return app.Stop()
 }
 
 func (app *GeoCNApp) lookupCountry(host string) string {
@@ -293,12 +275,11 @@ func (app *GeoCNApp) lookupCountry(host string) string {
 	}
 
 	app.lock.RLock()
+	defer app.lock.RUnlock()
 	if app.dbReader == nil {
-		app.lock.RUnlock()
 		return ""
 	}
 	record, err := app.dbReader.Country(nip)
-	app.lock.RUnlock()
 
 	if err != nil {
 		return ""
@@ -339,24 +320,29 @@ func (m *GeoCN) Provision(ctx caddy.Context) error {
 //
 //	geocn
 func (m *GeoCN) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
-	// The matcher itself has no configuration - all config is on the app
 	d.Next()
+	if d.Next() {
+		return d.ArgErr()
+	}
 	return nil
 }
 
-func (m *GeoCN) MatchWithError(r *http.Request) (bool, error) {
-	return m.Match(r), nil
+func (m *GeoCN) Match(r *http.Request) bool {
+	matched, _ := m.MatchWithError(r)
+	return matched
 }
 
-func (m *GeoCN) Match(r *http.Request) bool {
+func (m *GeoCN) MatchWithError(r *http.Request) (bool, error) {
 	if m.app == nil {
-		m.logger.Error("geocn app not initialized")
-		return false
+		return false, fmt.Errorf("geocn app not initialized")
+	}
+	if err := m.app.startup.wait(r.Context(), m.app.updates.ctx); err != nil {
+		return false, err
 	}
 
 	host, raw := extractClientIP(r)
 	if host == "" {
-		return false
+		return false, nil
 	}
 
 	country := m.app.lookupCountry(host)
@@ -369,7 +355,7 @@ func (m *GeoCN) Match(r *http.Request) bool {
 			zap.Bool("is_cn", matched))
 	}
 
-	return matched
+	return matched, nil
 }
 
 // parseGeoCNAppCaddyfile parses the global geocn option.
@@ -387,37 +373,26 @@ func parseGeoCNAppCaddyfile(d *caddyfile.Dispenser, _ any) (any, error) {
 	app := new(GeoCNApp)
 
 	for d.Next() {
+		if d.NextArg() {
+			return nil, d.ArgErr()
+		}
 		for n := d.Nesting(); d.NextBlock(n); {
 			switch d.Val() {
 			case "interval":
-				if !d.NextArg() {
-					return nil, d.ArgErr()
-				}
-				val, err := caddy.ParseDuration(d.Val())
-				if err != nil {
+				if err := parseDurationArg(d, &app.Interval); err != nil {
 					return nil, err
 				}
-				app.Interval = caddy.Duration(val)
 			case "timeout":
-				if !d.NextArg() {
-					return nil, d.ArgErr()
-				}
-				val, err := caddy.ParseDuration(d.Val())
-				if err != nil {
+				if err := parseDurationArg(d, &app.Timeout); err != nil {
 					return nil, err
 				}
-				app.Timeout = caddy.Duration(val)
 			case "source":
-				if !d.NextArg() {
+				if !d.AllArgs(&app.Source) || app.Source == "" {
 					return nil, d.ArgErr()
 				}
-				app.Source = d.Val()
 			case "cache":
 				if err := parseCacheBlock(d, &app.EnableCache, &app.CacheTTL, &app.CacheMaxSize); err != nil {
 					return nil, err
-				}
-				if app.EnableCache != nil && !*app.EnableCache {
-					continue
 				}
 			default:
 				return nil, d.ArgErr()

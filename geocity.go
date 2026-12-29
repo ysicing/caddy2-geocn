@@ -1,6 +1,7 @@
 package geocn
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"net/http"
@@ -55,12 +56,15 @@ type GeoCityApp struct {
 	CacheTTL     caddy.Duration `json:"cache_ttl,omitempty"`
 	CacheMaxSize int            `json:"cache_max_size,omitempty"`
 
-	ctx           caddy.Context
+	startup       databaseStartup
+	updates       databaseUpdates
 	lock          *sync.RWMutex
 	searcherIPv4  *xdb.Searcher
 	searcherIPv6  *xdb.Searcher
 	localIPv4File string
 	localIPv6File string
+	loadedIPv4    os.FileInfo
+	loadedIPv6    os.FileInfo
 	logger        *zap.Logger
 	cache         *cityCache
 	httpClient    *http.Client
@@ -98,7 +102,8 @@ func (GeoCity) CaddyModule() caddy.ModuleInfo {
 }
 
 func (app *GeoCityApp) Provision(ctx caddy.Context) error {
-	app.ctx = ctx
+	app.updates.init(ctx.Context)
+	app.startup.done = make(chan struct{})
 	app.lock = new(sync.RWMutex)
 	app.logger = ctx.Logger()
 
@@ -124,7 +129,7 @@ func (app *GeoCityApp) Provision(ctx caddy.Context) error {
 	}
 
 	if *app.EnableCache {
-		if app.CacheMaxSize <= 0 {
+		if app.CacheMaxSize == 0 {
 			app.CacheMaxSize = 10000
 		}
 		if app.CacheTTL == 0 {
@@ -140,46 +145,40 @@ func (app *GeoCityApp) Provision(ctx caddy.Context) error {
 
 // Validate implements caddy.Validator.
 func (app *GeoCityApp) Validate() error {
-	if app.Interval <= 0 {
-		return fmt.Errorf("geocity: interval must be positive")
+	if err := validateSettings(app.Interval, app.Timeout, app.CacheTTL, app.CacheMaxSize); err != nil {
+		return fmt.Errorf("geocity: %w", err)
 	}
-	if app.IPv4Source != "" && !isHTTPSource(app.IPv4Source) {
-		if _, err := os.Stat(app.IPv4Source); err != nil {
-			return fmt.Errorf("geocity: ipv4_source file not found: %s", app.IPv4Source)
-		}
+	if err := validateSource(app.IPv4Source); err != nil {
+		return fmt.Errorf("geocity: ipv4_source: %w", err)
 	}
-	if app.IPv6Source != "" && !isHTTPSource(app.IPv6Source) {
-		if _, err := os.Stat(app.IPv6Source); err != nil {
-			return fmt.Errorf("geocity: ipv6_source file not found: %s", app.IPv6Source)
-		}
+	if err := validateSource(app.IPv6Source); err != nil {
+		return fmt.Errorf("geocity: ipv6_source: %w", err)
 	}
 	return nil
 }
 
-func (app *GeoCityApp) Start() error {
-	// Create cache directory in Start() to avoid side effects during caddy validate
-	caddyDir := caddy.AppDataDir()
-	cacheDir := filepath.Join(caddyDir, "geocity")
-	if err := os.MkdirAll(cacheDir, 0750); err != nil {
-		return fmt.Errorf("failed to create cache directory: %w", err)
-	}
-	app.localIPv4File = filepath.Join(cacheDir, "ipv4.xdb")
-	app.localIPv6File = filepath.Join(cacheDir, "ipv6.xdb")
+func (app *GeoCityApp) Start() (err error) {
+	defer func() { app.startup.finish(err) }()
+	app.localIPv4File = databasePath(app.IPv4Source, "geocity", "ipv4.xdb")
+	app.localIPv6File = databasePath(app.IPv6Source, "geocity", "ipv6.xdb")
 
 	if app.EnableCache != nil && *app.EnableCache {
 		app.cache = newCityCache(app.CacheMaxSize, time.Duration(app.CacheTTL))
 	}
 
-	if err := app.loadDatabase(app.IPv4Source, app.localIPv4File, xdb.IPv4, &app.searcherIPv4); err != nil {
-		app.logger.Warn("failed to load IPv4 database",
-			zap.String("source", app.IPv4Source),
-			zap.Error(err))
+	databases := []struct {
+		source   string
+		file     string
+		version  *xdb.Version
+		searcher **xdb.Searcher
+	}{
+		{app.IPv4Source, app.localIPv4File, xdb.IPv4, &app.searcherIPv4},
+		{app.IPv6Source, app.localIPv6File, xdb.IPv6, &app.searcherIPv6},
 	}
-
-	if err := app.loadDatabase(app.IPv6Source, app.localIPv6File, xdb.IPv6, &app.searcherIPv6); err != nil {
-		app.logger.Warn("failed to load IPv6 database",
-			zap.String("source", app.IPv6Source),
-			zap.Error(err))
+	for _, db := range databases {
+		if err := app.loadDatabase(db.source, db.file, db.version, db.searcher); err != nil {
+			app.logger.Warn("failed to load "+db.version.Name+" database", zap.String("file", db.file), zap.Error(err))
+		}
 	}
 
 	if app.searcherIPv4 == nil && app.searcherIPv6 == nil {
@@ -188,29 +187,26 @@ func (app *GeoCityApp) Start() error {
 
 	// Only start background goroutines after all error checks pass
 	if app.cache != nil {
-		go app.cache.Cleanup(app.ctx)
+		app.updates.wg.Go(func() { app.cache.Cleanup(app.updates.ctx) })
 	}
-	go app.periodicUpdate()
+	for _, db := range databases {
+		if isHTTPSource(db.source) {
+			file := app.database(db.file, db.version, db.searcher)
+			app.updates.watch(file, time.Duration(app.Interval), func(ctx context.Context) error {
+				return app.tryUpdateSource(ctx, db.source, db.file, db.version, db.searcher)
+			}, app.logger)
+		}
+	}
 	return nil
 }
 
 func (app *GeoCityApp) Stop() error {
+	app.updates.stop()
 	return nil
 }
 
 func (app *GeoCityApp) Cleanup() error {
-	app.lock.Lock()
-	defer app.lock.Unlock()
-
-	if app.searcherIPv4 != nil {
-		app.searcherIPv4.Close()
-		app.searcherIPv4 = nil
-	}
-	if app.searcherIPv6 != nil {
-		app.searcherIPv6.Close()
-		app.searcherIPv6 = nil
-	}
-	return nil
+	return app.Stop()
 }
 
 // openXDBFromFile loads an xdb file entirely into memory and returns a Searcher.
@@ -278,22 +274,43 @@ func validateXDB(version *xdb.Version, data []byte) error {
 	return nil
 }
 
-func (app *GeoCityApp) loadDatabase(source, cacheFile string, version *xdb.Version, searcher **xdb.Searcher) error {
-	s, err := openXDBFromFile(version, cacheFile)
-	if err != nil {
-		return app.updateDatabase(source, cacheFile, version, searcher)
+func (app *GeoCityApp) loadedFile(version *xdb.Version) *os.FileInfo {
+	if version == xdb.IPv4 {
+		return &app.loadedIPv4
 	}
-	app.replaceSearcher(searcher, s)
-	app.logger.Debug("loaded database from cache",
-		zap.String("cache", cacheFile),
-		zap.String("source", source))
-	return nil
+	return &app.loadedIPv6
+}
+
+func (app *GeoCityApp) database(file string, version *xdb.Version, searcher **xdb.Searcher) databaseFile {
+	return databaseFile{
+		path:   file,
+		loaded: app.loadedFile(version),
+		load: func(path string) error {
+			next, err := openXDBFromFile(version, path)
+			if err != nil {
+				return err
+			}
+			app.replaceSearcher(searcher, next)
+			return nil
+		},
+	}
+}
+
+func (app *GeoCityApp) loadDatabase(source, file string, version *xdb.Version, searcher **xdb.Searcher) error {
+	db := app.database(file, version, searcher)
+	name := strings.ToLower(version.Name) + ".xdb"
+	return db.start(app.updates.ctx, source, name, func() error {
+		return app.updateDatabase(app.updates.ctx, source, file, version, searcher)
+	}, app.logger)
 }
 
 func (app *GeoCityApp) replaceSearcher(searcher **xdb.Searcher, next *xdb.Searcher) {
 	app.lock.Lock()
 	oldSearcher := *searcher
 	*searcher = next
+	if app.cache != nil {
+		app.cache.clear()
+	}
 	app.lock.Unlock()
 
 	if oldSearcher != nil {
@@ -301,88 +318,38 @@ func (app *GeoCityApp) replaceSearcher(searcher **xdb.Searcher, next *xdb.Search
 	}
 }
 
-func (app *GeoCityApp) updateDatabase(source, localFile string, version *xdb.Version, searcher **xdb.Searcher) error {
-	path := source
-	remote := isHTTPSource(source)
-	if remote {
-		ctx, cancel := getContextWithTimeout(app.ctx, app.Timeout)
-		defer cancel()
-		tempFile, err := downloadToTemp(ctx, app.httpClient, source, localFile)
-		if err != nil {
-			return fmt.Errorf("download %s database failed: %w", version.Name, err)
-		}
-		defer os.Remove(tempFile)
-		path = tempFile
-	}
-
-	data, err := os.ReadFile(filepath.Clean(path))
+func (app *GeoCityApp) updateDatabase(ctx context.Context, source, localFile string, version *xdb.Version, searcher **xdb.Searcher) error {
+	path, remote, err := downloadToTemp(ctx, app.httpClient, source, localFile)
 	if err != nil {
-		return fmt.Errorf("read %s database: %w", version.Name, err)
+		return fmt.Errorf("download %s database failed: %w", version.Name, err)
 	}
-	s, err := openXDB(version, data)
+	defer os.Remove(path)
+
+	s, err := openXDBFromFile(version, path)
 	if err != nil {
 		return fmt.Errorf("invalid %s database file: %w", version.Name, err)
 	}
-	if remote {
-		if err := os.Rename(path, localFile); err != nil {
-			s.Close()
-			return fmt.Errorf("replace %s database file failed: %w", version.Name, err)
-		}
-	} else if err := cacheLocalDatabase(localFile, data); err != nil {
-		app.logger.Debug("failed to copy database to cache, using source directly",
-			zap.String("source", source), zap.Error(err))
-		if version == xdb.IPv4 {
-			app.localIPv4File = source
-		} else {
-			app.localIPv6File = source
-		}
-		localFile = source
+	if err := os.Rename(path, localFile); err != nil {
+		s.Close()
+		return fmt.Errorf("replace %s database file failed: %w", version.Name, err)
 	}
 
+	recordDownload(localFile, remote, app.loadedFile(version), app.logger)
 	app.replaceSearcher(searcher, s)
 	app.logger.Info(version.Name+" database updated successfully", zap.String("file", localFile))
 	return nil
 }
 
-func (app *GeoCityApp) periodicUpdate() {
-	ticker := time.NewTicker(time.Duration(app.Interval))
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			app.tryUpdateSource(app.IPv4Source, app.localIPv4File, xdb.IPv4, &app.searcherIPv4)
-			app.tryUpdateSource(app.IPv6Source, app.localIPv6File, xdb.IPv6, &app.searcherIPv6)
-		case <-app.ctx.Done():
-			return
-		}
-	}
-}
-
-func (app *GeoCityApp) tryUpdateSource(source, localFile string, version *xdb.Version, searcher **xdb.Searcher) {
+func (app *GeoCityApp) tryUpdateSource(ctx context.Context, source, localFile string, version *xdb.Version, searcher **xdb.Searcher) error {
 	if !isHTTPSource(source) {
-		return
+		return nil
 	}
-
-	// 单栈启动后，另一份损坏缓存的修改时间不能阻止重试。
-	app.lock.RLock()
-	loaded := *searcher != nil
-	app.lock.RUnlock()
-	if loaded {
-		ctx, cancel := getContextWithTimeout(app.ctx, app.Timeout)
-		defer cancel()
-		ok, err := checkRemoteUpdate(ctx, app.httpClient, source, localFile, time.Duration(app.Interval))
-		if err != nil {
-			app.logger.Warn("check "+version.Name+" update failed", zap.Error(err))
-			return
-		}
-		if !ok {
-			return
-		}
+	db := app.database(localFile, version, searcher)
+	needed, err := db.needsUpdate(ctx, app.httpClient, source)
+	if err != nil || !needed {
+		return err
 	}
-	if err := app.updateDatabase(source, localFile, version, searcher); err != nil {
-		app.logger.Error("update "+version.Name+" database failed", zap.Error(err))
-	}
+	return app.updateDatabase(ctx, source, localFile, version, searcher)
 }
 
 func (app *GeoCityApp) lookupRegion(host string) string {
@@ -398,19 +365,18 @@ func (app *GeoCityApp) lookupRegion(host string) string {
 	}
 
 	app.lock.RLock()
+	defer app.lock.RUnlock()
 	searcher := app.searcherIPv6
 	if nip.Is4() || nip.Is4In6() {
 		searcher = app.searcherIPv4
 	}
 	if searcher == nil {
-		app.lock.RUnlock()
 		return ""
 	}
 	// 仅适用于 NewWithBuffer：缓冲区只读共享，复制查询器隔离可变 ioCount。
-	// 保持读锁到查询结束，避免更新或 Cleanup 与查询交错。
+	// 保持读锁到查询结束，避免换库与查询交错。
 	query := *searcher
 	region, err := query.Search(nip.Unmap().AsSlice())
-	app.lock.RUnlock()
 
 	if err != nil {
 		if ce := app.logger.Check(zap.DebugLevel, "failed to search IP location"); ce != nil {
@@ -429,11 +395,21 @@ func (app *GeoCityApp) lookupRegion(host string) string {
 
 // --- GeoCity matcher ---
 
+func regionParts(keyword string) []string {
+	var parts []string
+	for _, part := range strings.Split(keyword, "+") {
+		if part = strings.TrimSpace(part); part != "" {
+			parts = append(parts, part)
+		}
+	}
+	return parts
+}
+
 func (g *GeoCity) Provision(ctx caddy.Context) error {
 	g.logger = ctx.Logger()
 	g.allKeywords = make([][]string, len(g.Regions))
 	for i, keyword := range g.Regions {
-		g.allKeywords[i] = strings.Split(keyword, "+")
+		g.allKeywords[i] = regionParts(keyword)
 	}
 
 	appModule, err := ctx.App("geocity")
@@ -455,6 +431,11 @@ func (g *GeoCity) Validate() error {
 	if len(g.allKeywords) == 0 {
 		return fmt.Errorf("geocity matcher: at least one region, province, or city keyword must be specified")
 	}
+	for _, parts := range g.allKeywords {
+		if len(parts) == 0 {
+			return fmt.Errorf("geocity matcher: region keyword must contain a non-empty term")
+		}
+	}
 	return nil
 }
 
@@ -465,6 +446,9 @@ func (g *GeoCity) Validate() error {
 //	}
 func (g *GeoCity) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	for d.Next() {
+		if d.NextArg() {
+			return d.ArgErr()
+		}
 		for n := d.Nesting(); d.NextBlock(n); {
 			switch d.Val() {
 			case "regions":
@@ -485,14 +469,10 @@ func (g *GeoCity) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 // A keyword containing "+" requires all parts to be present (AND logic).
 // Multiple keywords are OR'd together.
 func (g *GeoCity) matchRegion(region string) bool {
-	if len(g.allKeywords) == 0 {
-		return true
-	}
-
 	for _, parts := range g.allKeywords {
-		allMatch := true
+		allMatch := len(parts) > 0
 		for _, part := range parts {
-			if part != "" && !strings.Contains(region, part) {
+			if !strings.Contains(region, part) {
 				allMatch = false
 				break
 			}
@@ -505,19 +485,22 @@ func (g *GeoCity) matchRegion(region string) bool {
 	return false
 }
 
-func (g *GeoCity) MatchWithError(r *http.Request) (bool, error) {
-	return g.Match(r), nil
+func (g *GeoCity) Match(r *http.Request) bool {
+	matched, _ := g.MatchWithError(r)
+	return matched
 }
 
-func (g *GeoCity) Match(r *http.Request) bool {
+func (g *GeoCity) MatchWithError(r *http.Request) (bool, error) {
 	if g.app == nil {
-		g.logger.Error("geocity app not initialized")
-		return false
+		return false, fmt.Errorf("geocity app not initialized")
+	}
+	if err := g.app.startup.wait(r.Context(), g.app.updates.ctx); err != nil {
+		return false, err
 	}
 
 	host, raw := extractClientIP(r)
 	if host == "" {
-		return false
+		return false, nil
 	}
 
 	region := g.app.lookupRegion(host)
@@ -531,7 +514,7 @@ func (g *GeoCity) Match(r *http.Request) bool {
 			zap.Bool("matched", matched))
 	}
 
-	return matched
+	return matched, nil
 }
 
 // parseGeoCityAppCaddyfile parses the global geocity option.
@@ -550,42 +533,30 @@ func parseGeoCityAppCaddyfile(d *caddyfile.Dispenser, _ any) (any, error) {
 	app := new(GeoCityApp)
 
 	for d.Next() {
+		if d.NextArg() {
+			return nil, d.ArgErr()
+		}
 		for n := d.Nesting(); d.NextBlock(n); {
 			switch d.Val() {
 			case "interval":
-				if !d.NextArg() {
-					return nil, d.ArgErr()
-				}
-				val, err := caddy.ParseDuration(d.Val())
-				if err != nil {
+				if err := parseDurationArg(d, &app.Interval); err != nil {
 					return nil, err
 				}
-				app.Interval = caddy.Duration(val)
 			case "timeout":
-				if !d.NextArg() {
-					return nil, d.ArgErr()
-				}
-				val, err := caddy.ParseDuration(d.Val())
-				if err != nil {
+				if err := parseDurationArg(d, &app.Timeout); err != nil {
 					return nil, err
 				}
-				app.Timeout = caddy.Duration(val)
 			case "ipv4_source":
-				if !d.NextArg() {
+				if !d.AllArgs(&app.IPv4Source) || app.IPv4Source == "" {
 					return nil, d.ArgErr()
 				}
-				app.IPv4Source = d.Val()
 			case "ipv6_source":
-				if !d.NextArg() {
+				if !d.AllArgs(&app.IPv6Source) || app.IPv6Source == "" {
 					return nil, d.ArgErr()
 				}
-				app.IPv6Source = d.Val()
 			case "cache":
 				if err := parseCacheBlock(d, &app.EnableCache, &app.CacheTTL, &app.CacheMaxSize); err != nil {
 					return nil, err
-				}
-				if app.EnableCache != nil && !*app.EnableCache {
-					continue
 				}
 			default:
 				return nil, d.ArgErr()

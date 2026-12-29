@@ -1,15 +1,18 @@
 package geocn
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -38,34 +41,99 @@ func isHTTPSource(source string) bool {
 	return strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://")
 }
 
-// 本地源可能在校验后被替换，缓存必须写入与内存查询器相同的字节。
-func cacheLocalDatabase(dst string, data []byte) error {
-	tempFile, err := writeTempFile(dst, bytes.NewReader(data))
-	if err != nil {
-		return err
+func validateSource(source string) error {
+	if isHTTPSource(source) {
+		u, err := url.Parse(source)
+		if err != nil || u.Hostname() == "" {
+			return fmt.Errorf("invalid HTTP database URL")
+		}
+		if port := u.Port(); port != "" {
+			n, err := strconv.ParseUint(port, 10, 16)
+			if err != nil || n == 0 {
+				return fmt.Errorf("invalid HTTP database port %q", port)
+			}
+		}
+		return nil
 	}
-	defer os.Remove(tempFile)
-	return os.Rename(tempFile, dst)
+	info, err := os.Stat(source)
+	if err != nil {
+		return fmt.Errorf("stat database: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("expected a regular database file: %s", source)
+	}
+	return nil
+}
+
+// 本地源每次启动直接读取。远端按完整 URL 隔离，避免换源或热重载时复用其他源的文件。
+func databasePath(source, dir, name string) string {
+	if !isHTTPSource(source) {
+		return source
+	}
+	return filepath.Join(caddy.AppDataDir(), dir, fmt.Sprintf("%x-%s", sha256.Sum256([]byte(source)), name))
+}
+
+// Caddy 的 HTTP App 可能先启动。所有等待者通过关闭通道看到同一次启动的结果。
+type databaseStartup struct {
+	done chan struct{}
+	err  error
+}
+
+func (s *databaseStartup) finish(err error) {
+	s.err = err
+	close(s.done)
+}
+
+func (s *databaseStartup) wait(ctx, app context.Context) error {
+	select {
+	case <-s.done:
+		return s.err
+	default:
+	}
+	select {
+	case <-s.done:
+		return s.err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-app.Done():
+		return app.Err()
+	}
+}
+
+func requestDatabase(ctx context.Context, client *http.Client, method, remoteURL string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, remoteURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%s database: invalid URL", method)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		// url.Error 包含完整的签名 URL，日志只保留请求方法和底层错误。
+		var requestErr *url.Error
+		if errors.As(err, &requestErr) {
+			err = requestErr.Err
+		}
+		return nil, fmt.Errorf("%s database: %w", method, err)
+	}
+	return resp, nil
 }
 
 // 启动恢复和定时更新可能重叠。各自下载到同目录的独立文件，由调用方校验后替换缓存或清理。
-func downloadToTemp(ctx context.Context, client *http.Client, remoteURL, localFile string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, remoteURL, nil)
-	if err != nil {
-		return "", fmt.Errorf("creating request: %w", err)
+func downloadToTemp(ctx context.Context, client *http.Client, remoteURL, localFile string) (string, remoteVersion, error) {
+	if err := os.MkdirAll(filepath.Dir(localFile), 0750); err != nil {
+		return "", remoteVersion{}, fmt.Errorf("create cache directory: %w", err)
 	}
-
-	resp, err := client.Do(req)
+	resp, err := requestDatabase(ctx, client, http.MethodGet, remoteURL)
 	if err != nil {
-		return "", fmt.Errorf("downloading: %w", err)
+		return "", remoteVersion{}, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("unexpected status code %d for %s", resp.StatusCode, remoteURL)
+		return "", remoteVersion{}, fmt.Errorf("GET database returned HTTP %d", resp.StatusCode)
 	}
 
-	return writeTempFile(localFile, resp.Body)
+	path, err := writeTempFile(localFile, resp.Body)
+	return path, responseVersion(resp.Header), err
 }
 
 func writeTempFile(localFile string, src io.Reader) (string, error) {
@@ -88,47 +156,29 @@ func writeTempFile(localFile string, src io.Reader) (string, error) {
 	return tempFile, nil
 }
 
-// checkRemoteUpdate checks if a remote file needs to be updated based on Last-Modified header.
-func checkRemoteUpdate(ctx context.Context, client *http.Client, remoteURL, localFile string, interval time.Duration) (bool, error) {
-	if _, err := os.Stat(localFile); err != nil {
-		return true, nil
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, remoteURL, nil)
-	if err != nil {
-		return false, err
-	}
-
-	resp, err := client.Do(req)
+// 比较同一数据源的两个远端版本，镜像同步时间可能晚于文件发布时间。
+func checkRemoteUpdate(ctx context.Context, client *http.Client, remoteURL string, previous remoteVersion) (bool, error) {
+	resp, err := requestDatabase(ctx, client, http.MethodHead, remoteURL)
 	if err != nil {
 		return false, err
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("HEAD %s returned %s", remoteURL, resp.Status)
-	}
-
-	fi, statErr := os.Stat(localFile)
-	lm := resp.Header.Get("Last-Modified")
-	if lm == "" {
-		if statErr != nil {
-			return true, nil
+	switch resp.StatusCode {
+	case http.StatusOK:
+		current := responseVersion(resp.Header)
+		if previous.ETag != "" && current.ETag != "" {
+			return previous.ETag != current.ETag, nil
 		}
-		if interval <= 0 {
-			interval = 24 * time.Hour
+		if previous.LastModified != "" && current.LastModified != "" {
+			return previous.LastModified != current.LastModified, nil
 		}
-		return time.Since(fi.ModTime()) >= interval, nil
+	case http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		// 调度器已等待完整检查周期，仅支持 GET 时直接下载。
+	default:
+		return false, fmt.Errorf("HEAD database returned HTTP %d", resp.StatusCode)
 	}
-
-	remoteTime, err := time.Parse(http.TimeFormat, lm)
-	if err != nil {
-		return false, fmt.Errorf("parse Last-Modified: %w", err)
-	}
-	if statErr != nil {
-		return true, nil
-	}
-	return remoteTime.After(fi.ModTime()), nil
+	return true, nil
 }
 
 // newHTTPClient creates a new HTTP client with the given timeout.
@@ -142,17 +192,9 @@ func newHTTPClient(timeout time.Duration) *http.Client {
 	}
 }
 
-// getContextWithTimeout returns a context with timeout if timeout > 0, otherwise a cancelable context.
-func getContextWithTimeout(ctx context.Context, timeout caddy.Duration) (context.Context, context.CancelFunc) {
-	if timeout > 0 {
-		return context.WithTimeout(ctx, time.Duration(timeout))
-	}
-	return context.WithCancel(ctx)
-}
-
 // Generic cache implementation
 
-// Cache is a generic TTL cache with LRU eviction.
+// Cache is a generic TTL cache with random eviction.
 type Cache[T any] struct {
 	mu      sync.RWMutex
 	entries map[string]*cacheEntry[T]
@@ -163,6 +205,13 @@ type Cache[T any] struct {
 type cacheEntry[T any] struct {
 	value     T
 	timestamp time.Time
+}
+
+// 换库时持有应用写锁，确保旧查询已完成回填。
+func (c *Cache[T]) clear() {
+	c.mu.Lock()
+	clear(c.entries)
+	c.mu.Unlock()
 }
 
 // NewCache creates a new cache with the given max size and TTL.
@@ -265,11 +314,52 @@ func extractClientIP(r *http.Request) (host, raw string) {
 	return getHost(r.RemoteAddr), r.RemoteAddr
 }
 
+func validateSettings(interval, timeout, ttl caddy.Duration, size int) error {
+	switch {
+	case interval <= 0:
+		return fmt.Errorf("interval must be positive")
+	case timeout <= 0:
+		return fmt.Errorf("timeout must be positive")
+	case ttl < 0:
+		return fmt.Errorf("cache ttl must be positive")
+	case size < 0:
+		return fmt.Errorf("cache size must be positive")
+	}
+	return nil
+}
+
+func positiveDuration(value string) (caddy.Duration, error) {
+	duration, err := caddy.ParseDuration(value)
+	if err != nil {
+		return 0, err
+	}
+	if duration <= 0 {
+		return 0, fmt.Errorf("duration must be positive: %s", value)
+	}
+	return caddy.Duration(duration), nil
+}
+
+func parseDurationArg(d *caddyfile.Dispenser, target *caddy.Duration) error {
+	var value string
+	if !d.AllArgs(&value) {
+		return d.ArgErr()
+	}
+	duration, err := positiveDuration(value)
+	if err != nil {
+		return d.Errf("%v", err)
+	}
+	*target = duration
+	return nil
+}
+
 // parseCacheBlock parses the cache directive in a Caddyfile block.
 // It handles "cache off" and "cache ttl <dur> size <n>" syntax.
 func parseCacheBlock(d *caddyfile.Dispenser, enableCache **bool, cacheTTL *caddy.Duration, cacheMaxSize *int) error {
 	args := d.RemainingArgs()
 	if len(args) > 0 && args[0] == "off" {
+		if len(args) != 1 {
+			return d.ArgErr()
+		}
 		off := false
 		*enableCache = &off
 		return nil
@@ -283,23 +373,21 @@ func parseCacheBlock(d *caddyfile.Dispenser, enableCache **bool, cacheTTL *caddy
 			if i >= len(args) {
 				return d.Errf("missing value for cache ttl")
 			}
-			val, err := caddy.ParseDuration(args[i])
+			val, err := positiveDuration(args[i])
 			if err != nil {
 				return err
 			}
-			*cacheTTL = caddy.Duration(val)
+			*cacheTTL = val
 		case "size":
 			i++
 			if i >= len(args) {
 				return d.Errf("missing value for cache size")
 			}
-			var maxSize int
-			if _, err := fmt.Sscanf(args[i], "%d", &maxSize); err != nil {
+			maxSize, err := strconv.Atoi(args[i])
+			if err != nil || maxSize <= 0 {
 				return d.Errf("invalid cache size: %s", args[i])
 			}
-			if maxSize > 0 {
-				*cacheMaxSize = maxSize
-			}
+			*cacheMaxSize = maxSize
 		default:
 			return d.Errf("unknown cache option: %s", args[i])
 		}

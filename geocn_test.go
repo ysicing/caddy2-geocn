@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -37,13 +36,14 @@ func copyTestFile(t *testing.T, src, dst string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cacheLocalDatabase(dst, data); err != nil {
+	dir, err := os.OpenRoot(filepath.Dir(dst))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	if err := dir.WriteFile(filepath.Base(dst), data, 0600); err != nil {
 		t.Fatalf("copy file: %v", err)
 	}
-}
-
-func newTestContext() caddy.Context {
-	return caddy.Context{Context: context.Background()}
 }
 
 func checkCacheRecovery(t *testing.T, fixture, cache string, load, update func() error) {
@@ -60,6 +60,10 @@ func checkCacheRecovery(t *testing.T, fixture, cache string, load, update func()
 	if err := load(); err != nil {
 		t.Fatalf("reuse cache: %v", err)
 	}
+	version, err := os.ReadFile(filepath.Clean(cache + ".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := update(); err == nil {
 		t.Fatal("accepted an invalid update")
 	}
@@ -74,9 +78,13 @@ func checkCacheRecovery(t *testing.T, fixture, cache string, load, update func()
 	if !bytes.Equal(got, want) {
 		t.Fatal("cache differs from the valid download")
 	}
+	after, err := os.ReadFile(filepath.Clean(cache + ".json"))
+	if err != nil || !bytes.Equal(version, after) {
+		t.Fatalf("version metadata changed after failed update: %v", err)
+	}
 	files, err := os.ReadDir(filepath.Dir(cache))
-	if err != nil || len(files) != 1 {
-		t.Fatalf("expected only the database in cache directory, got %v, err=%v", files, err)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("expected only the database and its version in cache directory, got %v, err=%v", files, err)
 	}
 }
 
@@ -106,13 +114,13 @@ func TestGeoCNCacheRecovery(t *testing.T) {
 	app := &GeoCNApp{
 		Source:     server.URL,
 		localFile:  filepath.Join(t.TempDir(), "Country.mmdb"),
-		ctx:        newTestContext(),
+		updates:    databaseUpdates{ctx: t.Context()},
 		lock:       new(sync.RWMutex),
 		logger:     zap.NewNop(),
 		httpClient: server.Client(),
 	}
 	defer app.Cleanup()
-	checkCacheRecovery(t, fixture, app.localFile, app.loadDatabase, app.updateGeoFile)
+	checkCacheRecovery(t, fixture, app.localFile, app.loadDatabase, func() error { return app.updateGeoFile(t.Context()) })
 	if _, err := app.dbReader.Country(netip.MustParseAddr("1.1.1.1")); err != nil {
 		t.Fatalf("reader after failed update: %v", err)
 	}
@@ -129,7 +137,7 @@ func TestGeoCityCacheRecovery(t *testing.T) {
 			server := newDatabaseServer(t, fixture)
 			cache := filepath.Join(t.TempDir(), filename)
 			app := &GeoCityApp{
-				ctx:        newTestContext(),
+				updates:    databaseUpdates{ctx: t.Context()},
 				lock:       new(sync.RWMutex),
 				logger:     zap.NewNop(),
 				httpClient: server.Client(),
@@ -139,7 +147,7 @@ func TestGeoCityCacheRecovery(t *testing.T) {
 				return app.loadDatabase(server.URL, cache, version, &searcher)
 			}
 			update := func() error {
-				return app.updateDatabase(server.URL, cache, version, &searcher)
+				return app.updateDatabase(t.Context(), server.URL, cache, version, &searcher)
 			}
 			checkCacheRecovery(t, fixture, cache, load, update)
 			defer searcher.Close()
@@ -163,13 +171,15 @@ func TestGeoCityRetryMissingSearcher(t *testing.T) {
 	app := &GeoCityApp{
 		IPv4Source:    server.URL,
 		localIPv4File: cache,
-		ctx:           newTestContext(),
+		updates:       databaseUpdates{ctx: t.Context()},
 		lock:          new(sync.RWMutex),
 		logger:        zap.NewNop(),
 		httpClient:    server.Client(),
 	}
 	defer app.Cleanup()
-	app.tryUpdateSource(app.IPv4Source, cache, xdb.IPv4, &app.searcherIPv4)
+	if err := app.tryUpdateSource(t.Context(), app.IPv4Source, cache, xdb.IPv4, &app.searcherIPv4); err != nil {
+		t.Fatal(err)
+	}
 	if app.searcherIPv4 == nil {
 		t.Fatal("a newer but corrupt cache prevented recovery")
 	}
@@ -227,9 +237,10 @@ func TestGeoCNAppUpdateGeoFileReplacesReader(t *testing.T) {
 		Timeout:   caddy.Duration(time.Second),
 		Source:    srv.URL,
 		localFile: localFile,
-		ctx:       newTestContext(),
+		updates:   databaseUpdates{ctx: t.Context()},
 		lock:      &sync.RWMutex{},
 		dbReader:  initialReader,
+		cache:     newIPCache(10, time.Hour),
 		logger:    zap.NewNop(),
 		httpClient: &http.Client{
 			Timeout: time.Second,
@@ -240,8 +251,12 @@ func TestGeoCNAppUpdateGeoFileReplacesReader(t *testing.T) {
 		},
 	}
 
-	if err := app.updateGeoFile(); err != nil {
+	app.cache.Set("114.114.114.114", "")
+	if err := app.updateGeoFile(t.Context()); err != nil {
 		t.Fatalf("updateGeoFile failed: %v", err)
+	}
+	if got := app.lookupCountry("114.114.114.114"); got != "CN" {
+		t.Errorf("stale country after update: %q", got)
 	}
 
 	if app.dbReader == nil {
@@ -309,9 +324,10 @@ func TestGeoCityUpdateDatabaseReplacesSearcher(t *testing.T) {
 		Timeout:       caddy.Duration(time.Second),
 		IPv4Source:    srv.URL,
 		localIPv4File: localFile,
-		ctx:           newTestContext(),
+		updates:       databaseUpdates{ctx: t.Context()},
 		lock:          &sync.RWMutex{},
 		searcherIPv4:  initialSearcher,
+		cache:         newCityCache(10, time.Hour),
 		logger:        zap.NewNop(),
 		httpClient: &http.Client{
 			Timeout: time.Second,
@@ -322,8 +338,12 @@ func TestGeoCityUpdateDatabaseReplacesSearcher(t *testing.T) {
 		},
 	}
 
-	if err := module.updateDatabase(module.IPv4Source, module.localIPv4File, xdb.IPv4, &module.searcherIPv4); err != nil {
+	module.cache.Set("114.114.114.114", "")
+	if err := module.updateDatabase(t.Context(), module.IPv4Source, module.localIPv4File, xdb.IPv4, &module.searcherIPv4); err != nil {
 		t.Fatalf("updateDatabase failed: %v", err)
+	}
+	if got := module.lookupRegion("114.114.114.114"); got == "" {
+		t.Error("stale empty region after update")
 	}
 
 	if module.searcherIPv4 == nil {
@@ -365,17 +385,17 @@ func TestGeoCityMatchRegion(t *testing.T) {
 		{"AND partial no match", []string{"河北+电信"}, "中国|0|河北省|石家庄市|联通", false},
 		{"AND all no match", []string{"广东+电信"}, "中国|0|河北省|石家庄市|联通", false},
 		{"mixed AND+OR", []string{"广东+电信", "河北"}, "中国|0|河北省|石家庄市|联通", true},
-		{"empty keywords match all", []string{}, "中国|0|河北省|石家庄市|联通", true},
+		{"empty keywords", []string{}, "中国|0|河北省|石家庄市|联通", false},
 		{"empty AND parts ignored", []string{"+河北++联通+"}, "中国|0|河北省|石家庄市|联通", true},
-		{"only separators match all", []string{"++"}, "中国|0|河北省|石家庄市|联通", true},
-		{"empty keyword matches all", []string{""}, "中国|0|河北省|石家庄市|联通", true},
+		{"only separators", []string{"++"}, "中国|0|河北省|石家庄市|联通", false},
+		{"empty keyword", []string{""}, "中国|0|河北省|石家庄市|联通", false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			g := &GeoCity{}
 			for _, keyword := range tt.keywords {
-				g.allKeywords = append(g.allKeywords, strings.Split(keyword, "+"))
+				g.allKeywords = append(g.allKeywords, regionParts(keyword))
 			}
 			got := g.matchRegion(tt.region)
 			if got != tt.want {
@@ -405,7 +425,7 @@ func TestDownloadFileRejectsInvalidTLS(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 
-	_, err := downloadToTemp(ctx, client, tlsSrv.URL, target)
+	_, _, err := downloadToTemp(ctx, client, tlsSrv.URL, target)
 	if err == nil {
 		t.Fatalf("expected TLS download to fail due to self-signed certificate")
 	}

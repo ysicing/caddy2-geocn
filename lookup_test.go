@@ -143,8 +143,10 @@ func BenchmarkMatcherCacheHit(b *testing.B) {
 	cnCache.Set(ip, "CN")
 	cityCache := newCityCache(10000, time.Hour)
 	cityCache.Set(ip, "中国|江苏省|南京市|电信")
-	cn := &GeoCN{app: &GeoCNApp{cache: cnCache}, logger: zap.NewNop()}
-	city := &GeoCity{app: &GeoCityApp{cache: cityCache}, logger: zap.NewNop(), allKeywords: [][]string{{"江苏省", "电信"}}}
+	ready := databaseStartup{done: make(chan struct{})}
+	ready.finish(nil)
+	cn := &GeoCN{app: &GeoCNApp{startup: ready, cache: cnCache}, logger: zap.NewNop()}
+	city := &GeoCity{app: &GeoCityApp{startup: ready, cache: cityCache}, logger: zap.NewNop(), allKeywords: [][]string{{"江苏省", "电信"}}}
 	request := &http.Request{RemoteAddr: ip + ":443"}
 	trusted := request.WithContext(context.WithValue(context.Background(), caddyhttp.VarsCtxKey, map[string]any{caddyhttp.ClientIPVarKey: ip}))
 	for _, tc := range []struct {
