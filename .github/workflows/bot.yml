@@ -2,17 +2,25 @@ name: BotAutoMerge
 
 on: pull_request
 
-permissions: write-all
+permissions:
+  contents: read
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
   update:
     name: Update
+    needs: test
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
-      - uses: actions/checkout@v7
-      - name: Pull Request Automerge
-        if: github.actor == 'dependabot[bot]'
-        uses: peter-evans/enable-pull-request-automerge@v3
-        with:
-          pull-request-number: ${{ github.event.pull_request.number }}
-          merge-method: rebase
+      # master 没有必需检查，GitHub 自动合并不会等待测试，因此测试通过后直接合并已测试的提交。
+      - name: Merge pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge "$PR_URL" --rebase --match-head-commit "$HEAD_SHA"

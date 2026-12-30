@@ -1,10 +1,14 @@
 name: Build Docker Image
 on:
   push:
+    branches: [master]
   # schedule:
   #   - cron: '0 */12 * * *'
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
   build:
+    needs: test
     name: build docker image
     runs-on: ubuntu-latest
     steps:
