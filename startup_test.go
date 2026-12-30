@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig"
@@ -132,18 +133,28 @@ func TestLegacyCacheRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	copyTestFile(t, fixturePath(t, "Country.mmdb"), filepath.Join(dir, "Country.mmdb"))
-	server := httptest.NewServer(http.NotFoundHandler())
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		http.ServeFile(w, r, filepath.Join(dir, "Country.mmdb"))
+	}))
 	defer server.Close()
 	app := &GeoCNApp{Source: server.URL}
 	provisionApp(t, app)
 	if err := app.Start(); err != nil {
 		t.Fatal(err)
 	}
-	if app.lookupCountry("114.114.114.114") != "CN" {
-		t.Fatal("expected valid legacy database during outage")
+	if got, err := app.lookupCountry("114.114.114.114"); err != nil || got != "CN" {
+		t.Fatalf("legacy country during outage: %q, %v", got, err)
 	}
-	if retry, err := app.checkNeedUpdate(t.Context()); !retry || err != nil {
-		t.Fatalf("expected retry for missing source-specific cache, got %v, %v", retry, err)
+	if err := app.updateGeoFile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(app.localFile); err != nil || requests.Load() != 2 {
+		t.Fatalf("failed to refresh legacy database: attempts=%d err=%v", requests.Load(), err)
 	}
 }
 
@@ -201,7 +212,7 @@ func TestGeoCityLegacyCacheRetry(t *testing.T) {
 	if app.lookupRegion("114.114.114.114") == "" {
 		t.Fatal("legacy IPv4 database unavailable")
 	}
-	if err := app.tryUpdateSource(t.Context(), server.URL, app.localIPv4File, xdb.IPv4, &app.searcherIPv4); err != nil {
+	if err := app.updateDatabase(t.Context(), server.URL, app.localIPv4File, xdb.IPv4, &app.searcherIPv4); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(app.localIPv4File); err != nil || attempts.Load() != 2 {
@@ -218,23 +229,6 @@ func TestGeoCityLegacyCacheRetry(t *testing.T) {
 	}
 }
 
-func TestRemoteUpdateWithoutHEAD(t *testing.T) {
-	for _, status := range []int{405, 501, 500} {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(status)
-		}))
-		update, err := checkRemoteUpdate(t.Context(), server.Client(), server.URL, remoteVersion{})
-		if status == 500 {
-			if err == nil || update {
-				t.Error("expected server error")
-			}
-		} else if err != nil || !update {
-			t.Errorf("HEAD %d: update=%v, err=%v", status, update, err)
-		}
-		server.Close()
-	}
-}
-
 func TestDatabaseErrorsOmitSignedURL(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -245,15 +239,12 @@ func TestDatabaseErrorsOmitSignedURL(t *testing.T) {
 	app.localFile = filepath.Join(t.TempDir(), "Country.mmdb")
 	check := func(ctx context.Context) {
 		t.Helper()
-		_, headErr := checkRemoteUpdate(ctx, app.httpClient, app.Source, remoteVersion{})
-		getErr := app.updateGeoFile(ctx)
-		for _, err := range []error{headErr, getErr} {
-			if err == nil || strings.Contains(err.Error(), "test-signature") {
-				t.Errorf("expected a redacted error, got %v", err)
-			}
-			if ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
-				t.Errorf("lost cancellation: %v", err)
-			}
+		err := app.updateGeoFile(ctx)
+		if err == nil || strings.Contains(err.Error(), "test-signature") {
+			t.Errorf("expected a redacted error, got %v", err)
+		}
+		if ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
+			t.Errorf("lost cancellation: %v", err)
 		}
 	}
 	check(t.Context())
@@ -288,6 +279,11 @@ func TestCaddyfileValidation(t *testing.T) {
 		}
 		if err := validate(config("cache ttl 1m size 100")); err != nil {
 			t.Error(err)
+		}
+		// 后一段会覆盖前一段的数据源，必须报错而不是静默生效。
+		duplicate := "{\n " + name + " {\n interval 1h\n }\n " + name + " {\n timeout 1m\n }\n}\n" + site("geocn")
+		if err := validate(duplicate); err == nil || !strings.Contains(err.Error(), "duplicate "+name) {
+			t.Errorf("duplicate %s option: %v", name, err)
 		}
 	}
 	for _, rule := range []string{"geocn extra", "geocity {\n regions \"\"\n }", "geocity {\n regions 北京 ++\n }"} {
@@ -338,16 +334,17 @@ func TestGeoCityRetryRecoveredFile(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	server := httptest.NewServer(http.NotFoundHandler())
 	defer server.Close()
-	app := &GeoCityApp{IPv4Source: server.URL, IPv6Source: fixturePath(t, "ip2region_v6.xdb")}
+	app := &GeoCityApp{IPv4Source: server.URL, IPv6Source: fixturePath(t, "ip2region_v6.xdb"), Interval: caddy.Duration(100 * time.Millisecond)}
 	provisionApp(t, app)
 	if err := app.Start(); err != nil {
 		t.Fatal(err)
 	}
 	copyTestFile(t, fixturePath(t, "ip2region_v4.xdb"), app.localIPv4File)
-	if err := app.tryUpdateSource(t.Context(), server.URL, app.localIPv4File, xdb.IPv4, &app.searcherIPv4); err != nil {
-		t.Fatal(err)
-	}
-	if got := app.lookupRegion("114.114.114.114"); got == "" {
-		t.Fatal("valid IPv4 cache ignored during recovery")
+	deadline := time.Now().Add(3 * time.Second)
+	for app.lookupRegion("114.114.114.114") == "" {
+		if time.Now().After(deadline) {
+			t.Fatal("valid IPv4 cache ignored during recovery")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

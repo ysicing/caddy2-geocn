@@ -2,6 +2,7 @@ package geocn
 
 import (
 	"bytes"
+	"compress/gzip"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -75,50 +76,64 @@ func TestLegacyCacheAfterMigration(t *testing.T) {
 	}
 }
 
-func TestRemoteVersions(t *testing.T) {
-	for _, header := range []string{"ETag", "Last-Modified"} {
-		t.Run(header, func(t *testing.T) {
-			t.Setenv("XDG_DATA_HOME", t.TempDir())
-			var changed atomic.Bool
-			fixture := fixturePath(t, "Country.mmdb")
-			body, err := os.ReadFile(filepath.Clean(fixture))
-			if err != nil {
-				t.Fatal(err)
-			}
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				etag, modified := `"old"`, "Mon, 01 Jan 2024 00:00:00 GMT"
-				if changed.Load() {
-					etag, modified = `"new"`, "Tue, 02 Jan 2024 00:00:00 GMT"
-				}
-				w.Header().Set("Last-Modified", modified)
-				if header == "ETag" {
-					w.Header().Set("ETag", etag)
-					w.Header().Set("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT")
-				}
-				if r.Method == http.MethodGet {
-					_, _ = w.Write(body)
-				}
-			}))
-			defer server.Close()
-			app := &GeoCNApp{Source: server.URL}
-			provisionApp(t, app)
-			if err := app.Start(); err != nil {
-				t.Fatal(err)
-			}
-			if need, err := app.checkNeedUpdate(t.Context()); need || err != nil {
-				t.Fatalf("unchanged: %v %v", need, err)
-			}
-			changed.Store(true)
-			if need, err := app.checkNeedUpdate(t.Context()); !need || err != nil {
-				t.Fatalf("changed: %v %v", need, err)
-			}
-			if err := app.tryUpdate(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			if need, err := app.checkNeedUpdate(t.Context()); need || err != nil {
-				t.Fatalf("updated version still marked stale: %v %v", need, err)
-			}
-		})
+func TestUpdateByContent(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	original, err := os.ReadFile(fixturePath(t, "Country.mmdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := bytes.ReplaceAll(original, []byte("iso_codeBCN"), []byte("iso_codeBJP"))
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.Header.Get("If-None-Match") != "" || r.Header.Get("If-Modified-Since") != "" {
+			t.Errorf("expected unconditional GET, got %s %v", r.Method, r.Header)
+		}
+		switch requests.Add(1) {
+		case 1:
+			_, _ = w.Write(original)
+		case 2:
+			w.Header().Set("Content-Encoding", "gzip")
+			gz := gzip.NewWriter(w)
+			_, _ = gz.Write(original)
+			_ = gz.Close()
+		default:
+			_, _ = w.Write(updated)
+		}
+	}))
+	defer server.Close()
+	on := true
+	app := &GeoCNApp{Source: server.URL, EnableCache: &on}
+	provisionApp(t, app)
+	if err := app.Start(); err != nil {
+		t.Fatal(err)
+	}
+	const ip = "114.114.114.114"
+	if got, err := app.lookupCountry(ip); err != nil || got != "CN" {
+		t.Fatal(got, err)
+	}
+	reader, info := app.dbReader, app.loaded
+	checked := savedCheck(app.localFile, info).Checked
+	if err := app.updateGeoFile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	current, err := os.Stat(app.localFile)
+	if err != nil || !os.SameFile(info, current) || reader != app.dbReader {
+		t.Fatalf("identical download replaced the database: %v", err)
+	}
+	if _, found := app.cache.Get(ip); !found {
+		t.Fatal("identical download cleared the lookup cache")
+	}
+	if !savedCheck(app.localFile, info).Checked.After(checked) {
+		t.Fatal("check time did not advance")
+	}
+	if err := app.updateGeoFile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := app.lookupCountry(ip); err != nil || got != "JP" {
+		t.Fatalf("missed same-size change: %q, %v", got, err)
+	}
+	if requests.Load() != 3 {
+		t.Fatalf("expected one GET per download, got %d requests", requests.Load())
 	}
 }
 
@@ -131,13 +146,10 @@ func TestReloadWhileUpdating(t *testing.T) {
 	updated := bytes.ReplaceAll(body, []byte("iso_codeBCN"), []byte("iso_codeBJP"))
 	var downloads atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT")
-		if r.Method == http.MethodGet {
-			if downloads.Add(1) == 1 {
-				_, _ = w.Write(body)
-			} else {
-				_, _ = w.Write(updated)
-			}
+		if downloads.Add(1) == 1 {
+			_, _ = w.Write(body)
+		} else {
+			_, _ = w.Write(updated)
 		}
 	}))
 	defer server.Close()
@@ -152,30 +164,28 @@ func TestReloadWhileUpdating(t *testing.T) {
 		t.Fatal(err)
 	}
 	const ip = "114.114.114.114"
-	if got := next.lookupCountry(ip); got != "CN" {
-		t.Fatalf("initial country %s", got)
+	if got, err := next.lookupCountry(ip); err != nil || got != "CN" {
+		t.Fatalf("initial country %s, %v", got, err)
 	}
 	if err := old.updateGeoFile(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := next.checkNeedUpdate(t.Context()); err != nil {
+	if err := next.database().sync(); err != nil {
 		t.Fatal(err)
 	}
-	if got := next.lookupCountry(ip); got != "JP" || downloads.Load() != 2 {
-		t.Fatalf("country %q, GETs %d", got, downloads.Load())
+	if got, err := next.lookupCountry(ip); err != nil || got != "JP" || downloads.Load() != 2 {
+		t.Fatalf("country %q, GETs %d, %v", got, downloads.Load(), err)
 	}
 }
 
 func TestUpdateAfterFrequentReload(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	fixture := fixturePath(t, "Country.mmdb")
-	checked := make(chan struct{}, 1)
+	checked := make(chan struct{})
+	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead {
-			select {
-			case checked <- struct{}{}:
-			default:
-			}
+		if requests.Add(1) == 2 {
+			close(checked)
 		}
 		http.ServeFile(w, r, fixture)
 	}))
@@ -209,8 +219,9 @@ func TestReloadDuringSlowCheck(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	fixture := fixturePath(t, "Country.mmdb")
 	started := make(chan struct{}, 1)
+	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead {
+		if requests.Add(1) > 1 {
 			started <- struct{}{}
 			<-r.Context().Done()
 			return
@@ -251,11 +262,12 @@ func TestGeoCityIndependentUpdates(t *testing.T) {
 	v4 := fixturePath(t, "ip2region_v4.xdb")
 	v6 := fixturePath(t, "ip2region_v6.xdb")
 	var waiting atomic.Bool
+	var v4Requests atomic.Int32
 	checked := make(chan struct{}, 1)
 	canceled := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v4" {
-			if r.Method == http.MethodHead {
+			if v4Requests.Add(1) > 1 {
 				waiting.Store(true)
 				<-r.Context().Done()
 				close(canceled)
@@ -264,7 +276,7 @@ func TestGeoCityIndependentUpdates(t *testing.T) {
 			http.ServeFile(w, r, v4)
 			return
 		}
-		if r.Method == http.MethodHead && waiting.Load() {
+		if waiting.Load() {
 			select {
 			case checked <- struct{}{}:
 			default:
@@ -301,9 +313,9 @@ func TestIncompatibleMMDB(t *testing.T) {
 	}
 	// 修改测试库的类型标记，模拟可打开但不支持 Country 的 MMDB。
 	asn := bytes.Replace(body, []byte("database_typeNGeoIP2-Country"), []byte("database_typeLGeoLite2-ASN"), 1)
-	var wrong atomic.Bool
+	var incompatible atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if wrong.Load() {
+		if incompatible.Load() {
 			_, _ = w.Write(asn)
 			return
 		}
@@ -315,17 +327,120 @@ func TestIncompatibleMMDB(t *testing.T) {
 	if err := app.Start(); err != nil {
 		t.Fatal(err)
 	}
-	wrong.Store(true)
+	incompatible.Store(true)
 	var invalidMethod geoip2.InvalidMethodError
 	if err := app.updateGeoFile(t.Context()); !errors.As(err, &invalidMethod) {
 		t.Fatalf("expected incompatible database type, got %v", err)
 	}
-	if got := app.lookupCountry("114.114.114.114"); got != "CN" {
-		t.Errorf("country after failed update: %q", got)
+	if got, err := app.lookupCountry("114.114.114.114"); err != nil || got != "CN" {
+		t.Errorf("country after failed update: %q, %v", got, err)
 	}
 	disk, err := os.ReadFile(filepath.Clean(app.localFile))
 	if err != nil || !bytes.Equal(body, disk) {
 		t.Fatalf("valid cache replaced: %v", err)
+	}
+}
+
+func TestRestoreMissingDatabase(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	fixture := fixturePath(t, "Country.mmdb")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, fixture)
+	}))
+	defer server.Close()
+	app := &GeoCNApp{Source: server.URL}
+	provisionApp(t, app)
+	if err := app.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(app.localFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.updateGeoFile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(app.localFile); err != nil {
+		t.Fatalf("missing database was not restored: %v", err)
+	}
+}
+
+func TestRotatingDatabaseSources(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	fixture := fixturePath(t, "Country.mmdb")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, fixture)
+	}))
+	defer server.Close()
+	var active string
+	for _, id := range []string{"a", "b", "c", "d", "e"} {
+		app := &GeoCNApp{Source: server.URL + "?revision=" + id}
+		provisionApp(t, app)
+		if err := app.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if id == "a" {
+			active = app.localFile
+			continue
+		}
+		if err := app.Stop(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(active); err != nil {
+		t.Fatalf("active database removed: %v", err)
+	}
+	if err := pruneDatabaseCaches(t.Context(), active); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(active))
+	if err != nil || len(entries) != 4 {
+		t.Fatalf("expected one active and one idle database/metadata pair, got %d files: %v", len(entries), err)
+	}
+}
+
+func TestGeoCityPrunesAfterRecovery(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	v4 := fixturePath(t, "ip2region_v4.xdb")
+	var attempts atomic.Int32
+	checked := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("revision") == "c" {
+			switch attempts.Add(1) {
+			case 1:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			case 3:
+				// 第二次请求恢复成功，下一轮开始时清理已经完成。
+				close(checked)
+			}
+		}
+		http.ServeFile(w, r, v4)
+	}))
+	defer server.Close()
+	for _, id := range []string{"a", "b", "c"} {
+		app := &GeoCityApp{
+			IPv4Source: server.URL + "?revision=" + id,
+			IPv6Source: fixturePath(t, "ip2region_v6.xdb"),
+			Interval:   caddy.Duration(50 * time.Millisecond),
+		}
+		provisionApp(t, app)
+		if err := app.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if id == "c" {
+			select {
+			case <-checked:
+			case <-time.After(5 * time.Second):
+				t.Fatal("IPv4 database did not recover")
+			}
+			files, err := filepath.Glob(filepath.Join(filepath.Dir(app.localIPv4File), "*-ipv4.xdb"))
+			if err != nil || len(files) != 2 {
+				t.Fatalf("expected recovered IPv4 and one idle cache, got %v: %v", files, err)
+			}
+		}
+		if err := app.Stop(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -341,19 +456,13 @@ func TestReloadSharesDownload(t *testing.T) {
 	release := make(chan struct{})
 	canceled := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead {
-			w.Header().Set("ETag", `"v2"`)
-			return
-		}
 		switch gets.Add(1) {
 		case 1:
-			w.Header().Set("ETag", `"v1"`)
 			_, _ = w.Write(body)
 		case 2:
 			close(started)
 			select {
 			case <-release:
-				w.Header().Set("ETag", `"v2"`)
 				_, _ = w.Write(updated)
 			case <-r.Context().Done():
 				close(canceled)
@@ -378,8 +487,8 @@ func TestReloadSharesDownload(t *testing.T) {
 	if err := next.Start(); err != nil {
 		t.Fatal(err)
 	}
-	if got := next.lookupCountry("114.114.114.114"); got != "CN" {
-		t.Fatal(got)
+	if got, err := next.lookupCountry("114.114.114.114"); err != nil || got != "CN" {
+		t.Fatal(got, err)
 	}
 	stopped := make(chan error, 1)
 	go func() { stopped <- old.Stop() }()
@@ -395,7 +504,14 @@ func TestReloadSharesDownload(t *testing.T) {
 	}
 	close(release)
 	deadline := time.After(2 * time.Second)
-	for next.lookupCountry("114.114.114.114") != "JP" {
+	for {
+		got, err := next.lookupCountry("114.114.114.114")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got == "JP" {
+			break
+		}
 		select {
 		case <-canceled:
 			t.Fatal("reload canceled shared download")
@@ -411,9 +527,9 @@ func TestReloadSharesDownload(t *testing.T) {
 
 func TestReloadSharesFailedCheck(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
-	heads := make(chan struct{}, 2)
+	requests := make(chan struct{}, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		heads <- struct{}{}
+		requests <- struct{}{}
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(server.Close)
@@ -436,7 +552,7 @@ func TestReloadSharesFailedCheck(t *testing.T) {
 	}
 	old := start()
 	select {
-	case <-heads:
+	case <-requests:
 	case <-time.After(2 * time.Second):
 		t.Fatal("missing overdue check")
 	}
@@ -445,7 +561,7 @@ func TestReloadSharesFailedCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case <-heads:
+	case <-requests:
 		t.Fatal("reload retried failed check immediately")
 	case <-time.After(150 * time.Millisecond):
 	}

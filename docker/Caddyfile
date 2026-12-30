@@ -17,17 +17,16 @@
 
 {
     debug
+    geocn {
+        source "/etc/caddy/Country.mmdb"
+    }
 }
 
 :80 {
     import COMCFG
     import LOG
     metrics /metrics
-    @geofilter {
-        geocn {
-            source "/etc/caddy/Country.mmdb"
-        }
-    }
+    @geofilter geocn
     file_server @geofilter {
         root /etc/caddy/example/deny
     }

@@ -17,7 +17,7 @@ example1.com {
     @allowed {
         geocity {
             regions "北京" "上海" "广东" "深圳"
-            # 匹配 ip2region 返回的任意字段
+            # 省市名称支持部分匹配
             # 例如 "中国|0|北京|北京市|联通" 会匹配 "北京"
         }
     }
@@ -42,7 +42,7 @@ example1.com {
 
         # 更新策略
         interval 24h
-        timeout 30s
+        timeout 5m
 
         # 缓存配置
         cache ttl 10m size 20000
@@ -92,7 +92,7 @@ example3.com {
 }
 
 # ========================================
-# 示例4: 禁用缓存
+# 示例4: 显式禁用缓存（默认即为关闭）
 # ========================================
 {
     geocity {
@@ -154,14 +154,15 @@ example5.com {
 # 1. 全局配置（geocity app）：
 #    - ipv4_source / ipv6_source: 数据源（HTTP URL 或本地文件）
 #    - interval: 更新检查间隔（默认 24h）
-#    - timeout: 请求超时（默认 30s）
-#    - cache: 缓存配置（默认 ttl 5m size 10000）
+#    - timeout: 单次下载的总超时（默认 5m）
+#    - cache: 查询缓存（默认关闭，启用后默认 ttl 5m size 10000）
 #
 # 2. 匹配器配置（geocity matcher）：
-#    - regions: 地区关键词（在整个 region 字符串中搜索）
-#    - provinces / cities: 向后兼容，会与 regions 合并匹配
+#    - regions: 至少一个关键词，省市名称支持部分匹配
+#    - 带有 |CN 后缀的记录支持精确匹配国家代码 CN
+#    - 运营商匹配全名或去掉“中国”的简称，例如“河北+联通”
 #
 # 3. 匹配逻辑：
 #    - 非中国 IP → 返回 false
 #    - 匹配到 regions 中的关键词 → 返回 true
-#    - 未配置任何关键词 → 匹配所有中国 IP
+#    - 匹配所有中国 IP 请使用 geocn

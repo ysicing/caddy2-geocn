@@ -1,6 +1,7 @@
 package geocn
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -20,6 +21,11 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+)
+
+const (
+	connectTimeout  = 10 * time.Second
+	responseTimeout = 30 * time.Second
 )
 
 // getHost extracts the host part from an address string (may be IP or host:port).
@@ -100,40 +106,63 @@ func (s *databaseStartup) wait(ctx, app context.Context) error {
 	}
 }
 
-func requestDatabase(ctx context.Context, client *http.Client, method, remoteURL string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, remoteURL, nil)
+// 每次完整下载，按解压后的内容比较。返回空路径表示原库可继续使用。
+func (f databaseFile) downloadToTemp(ctx context.Context, client *http.Client, remoteURL string) (string, error) {
+	if err := os.MkdirAll(filepath.Dir(f.path), 0750); err != nil {
+		return "", fmt.Errorf("create cache directory: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, remoteURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("%s database: invalid URL", method)
+		return "", fmt.Errorf("GET database: invalid URL")
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		// url.Error 包含完整的签名 URL，日志只保留请求方法和底层错误。
+		// url.Error 包含完整的签名 URL，日志只保留底层错误。
 		var requestErr *url.Error
 		if errors.As(err, &requestErr) {
 			err = requestErr.Err
 		}
-		return nil, fmt.Errorf("%s database: %w", method, err)
-	}
-	return resp, nil
-}
-
-// 启动恢复和定时更新可能重叠。各自下载到同目录的独立文件，由调用方校验后替换缓存或清理。
-func downloadToTemp(ctx context.Context, client *http.Client, remoteURL, localFile string) (string, remoteVersion, error) {
-	if err := os.MkdirAll(filepath.Dir(localFile), 0750); err != nil {
-		return "", remoteVersion{}, fmt.Errorf("create cache directory: %w", err)
-	}
-	resp, err := requestDatabase(ctx, client, http.MethodGet, remoteURL)
-	if err != nil {
-		return "", remoteVersion{}, err
+		return "", fmt.Errorf("GET database: %w", err)
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
-		return "", remoteVersion{}, fmt.Errorf("GET database returned HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("GET database returned HTTP %d", resp.StatusCode)
 	}
 
-	path, err := writeTempFile(localFile, resp.Body)
-	return path, responseVersion(resp.Header), err
+	digest := sha256.New()
+	path, err := writeTempFile(f.path, io.TeeReader(resp.Body, digest))
+	if err != nil {
+		return "", err
+	}
+	same, err := sameContent(f.path, digest.Sum(nil))
+	if err == nil && !same {
+		return path, nil
+	}
+	_ = os.Remove(path)
+	if err != nil {
+		return "", fmt.Errorf("compare cached database: %w", err)
+	}
+	// 磁盘缓存可能由另一实例恢复，确认当前实例也已加载成功再记录检查时间。
+	if err := f.sync(); err != nil {
+		return "", err
+	}
+	return "", saveCheck(f.path, *f.loaded)
+}
+
+func sameContent(path string, digest []byte) (bool, error) {
+	file, err := os.Open(filepath.Clean(path))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	current := sha256.New()
+	if _, err := io.Copy(current, file); err != nil {
+		return false, err
+	}
+	return bytes.Equal(current.Sum(nil), digest), nil
 }
 
 func writeTempFile(localFile string, src io.Reader) (string, error) {
@@ -156,38 +185,18 @@ func writeTempFile(localFile string, src io.Reader) (string, error) {
 	return tempFile, nil
 }
 
-// 比较同一数据源的两个远端版本，镜像同步时间可能晚于文件发布时间。
-func checkRemoteUpdate(ctx context.Context, client *http.Client, remoteURL string, previous remoteVersion) (bool, error) {
-	resp, err := requestDatabase(ctx, client, http.MethodHead, remoteURL)
-	if err != nil {
-		return false, err
-	}
-	defer resp.Body.Close()
-
-	switch resp.StatusCode {
-	case http.StatusOK:
-		current := responseVersion(resp.Header)
-		if previous.ETag != "" && current.ETag != "" {
-			return previous.ETag != current.ETag, nil
-		}
-		if previous.LastModified != "" && current.LastModified != "" {
-			return previous.LastModified != current.LastModified, nil
-		}
-	case http.StatusMethodNotAllowed, http.StatusNotImplemented:
-		// 调度器已等待完整检查周期，仅支持 GET 时直接下载。
-	default:
-		return false, fmt.Errorf("HEAD database returned HTTP %d", resp.StatusCode)
-	}
-	return true, nil
-}
-
 // newHTTPClient creates a new HTTP client with the given timeout.
 func newHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
-			DisableKeepAlives: true,
-			IdleConnTimeout:   timeout,
+			Proxy: http.ProxyFromEnvironment,
+			// 总超时要覆盖大文件传输。单独限制建连和等待响应头，避免失联的源长时间阻塞启动。
+			DialContext:           (&net.Dialer{Timeout: connectTimeout}).DialContext,
+			TLSHandshakeTimeout:   connectTimeout,
+			ResponseHeaderTimeout: responseTimeout,
+			ForceAttemptHTTP2:     true,
+			DisableKeepAlives:     true,
 		},
 	}
 }
@@ -312,6 +321,24 @@ func extractClientIP(r *http.Request) (host, raw string) {
 		return getHost(clientIP), clientIP
 	}
 	return getHost(r.RemoteAddr), r.RemoteAddr
+}
+
+// 数据库已在内存中，查询缓存只在 IP 高度重复时略有收益，IP 分散时淘汰开销反而更高，因此默认关闭。
+// JSON 中单独设置 TTL 或容量也视为启用，保持已有配置的效果。
+func cacheEnabled(enable *bool, ttl *caddy.Duration, size *int) *bool {
+	if enable == nil {
+		on := *ttl != 0 || *size != 0
+		enable = &on
+	}
+	if *enable {
+		if *ttl == 0 {
+			*ttl = caddy.Duration(5 * time.Minute)
+		}
+		if *size == 0 {
+			*size = 10000
+		}
+	}
+	return enable
 }
 
 func validateSettings(interval, timeout, ttl caddy.Duration, size int) error {

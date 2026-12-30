@@ -20,8 +20,8 @@ func TestGeoCNCacheEmptyResult(t *testing.T) {
 	defer reader.Close()
 	app := &GeoCNApp{dbReader: reader, lock: new(sync.RWMutex), cache: newIPCache(100, time.Minute)}
 	const ip = "1.1.1.1" // 本地 CN 数据库不包含此地址。
-	if got := app.lookupCountry(ip); got != "" {
-		t.Fatalf("expected empty country, got %q", got)
+	if got, err := app.lookupCountry(ip); err != nil || got != "" {
+		t.Fatalf("expected empty country, got %q, %v", got, err)
 	}
 	if got, found := app.cache.Get(ip); !found || got != "" {
 		t.Fatalf("successful empty lookup should be cached: value=%q found=%v", got, found)
@@ -30,7 +30,9 @@ func TestGeoCNCacheEmptyResult(t *testing.T) {
 	if _, found := app.cache.Get(ip); found {
 		t.Fatal("empty result should expire")
 	}
-	app.lookupCountry(ip)
+	if _, err := app.lookupCountry(ip); err != nil {
+		t.Fatal(err)
+	}
 	if _, found := app.cache.Get(ip); !found {
 		t.Fatal("expired empty result should be refreshed")
 	}
@@ -39,12 +41,19 @@ func TestGeoCNCacheEmptyResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	const otherIP = "8.8.8.8"
-	app.lookupCountry(otherIP)
+	app.startup.done = make(chan struct{})
+	app.startup.finish(nil)
+	matcher := &GeoCN{app: app, logger: zap.NewNop()}
+	if _, err := matcher.MatchWithError(&http.Request{RemoteAddr: otherIP}); err == nil {
+		t.Fatal("database error reported as a normal non-match")
+	}
 	if _, found := app.cache.Get(otherIP); found {
 		t.Fatal("database errors must not be cached")
 	}
 	for _, ip := range []string{"invalid", "127.0.0.1", "10.0.0.1"} {
-		app.lookupCountry(ip)
+		if _, err := app.lookupCountry(ip); err != nil {
+			t.Fatal(err)
+		}
 		if _, found := app.cache.Get(ip); found {
 			t.Fatalf("invalid/private address %q must not be cached", ip)
 		}
@@ -178,7 +187,9 @@ func BenchmarkLookup(b *testing.B) {
 	defer cnReader.Close()
 	cn := &GeoCNApp{dbReader: cnReader, lock: new(sync.RWMutex)}
 	cnEmpty := &GeoCNApp{dbReader: cnReader, lock: new(sync.RWMutex), cache: newIPCache(10000, time.Hour)}
-	cnEmpty.lookupCountry("1.1.1.1")
+	if _, err := cnEmpty.lookupCountry("1.1.1.1"); err != nil {
+		b.Fatal(err)
+	}
 	v4, err := openXDBFromFile(xdb.IPv4, "ip2region_v4.xdb")
 	if err != nil {
 		b.Fatal(err)
@@ -192,18 +203,17 @@ func BenchmarkLookup(b *testing.B) {
 	city := &GeoCityApp{searcherIPv4: v4, searcherIPv6: v6, lock: new(sync.RWMutex), logger: zap.NewNop()}
 	for _, tc := range []struct {
 		name   string
-		lookup func(string) string
-		ip     string
+		lookup func()
 	}{
-		{"GeoCN/NoCache", cn.lookupCountry, "114.114.114.114"},
-		{"GeoCN/EmptyCacheHit", cnEmpty.lookupCountry, "1.1.1.1"},
-		{"GeoCity/IPv4", city.lookupRegion, "114.114.114.114"},
-		{"GeoCity/IPv6", city.lookupRegion, "2400:3200::1"},
+		{"GeoCN/NoCache", func() { _, _ = cn.lookupCountry("114.114.114.114") }},
+		{"GeoCN/EmptyCacheHit", func() { _, _ = cnEmpty.lookupCountry("1.1.1.1") }},
+		{"GeoCity/IPv4", func() { city.lookupRegion("114.114.114.114") }},
+		{"GeoCity/IPv6", func() { city.lookupRegion("2400:3200::1") }},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				tc.lookup(tc.ip)
+				tc.lookup()
 			}
 		})
 	}

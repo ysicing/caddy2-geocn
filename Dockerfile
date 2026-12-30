@@ -34,6 +34,8 @@ ENV XDG_CONFIG_HOME=/config
 
 ENV XDG_DATA_HOME=/data
 
+RUN caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
 EXPOSE 80
 EXPOSE 443
 EXPOSE 443/udp

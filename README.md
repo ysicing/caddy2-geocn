@@ -16,16 +16,17 @@ xcaddy build --with github.com/ysicing/caddy2-geocn
 
 ### GeoCN 模块
 - 🇨🇳 识别中国 IP 地址
+- 使用纯 IPv4 国家库时，IPv6 地址按未命中处理，IPv4 映射地址按 IPv4 查询
 - 🧠 IP 获取：优先使用 Caddy 的 `ClientIPVarKey`（需配置 `trusted_proxies`），回退到 `RemoteAddr`
 - 🔄 自动更新 GeoIP2 数据库（默认每 24h 检查）
-- 🗄️ 查询结果缓存（默认启用：TTL 5m，容量 10000）
+- 🗄️ 可选的查询结果缓存（默认关闭）
 - 🚀 全局单例：所有站点共享同一数据库和缓存，资源高效
 
 ### GeoCity 模块
 - 🏙️ 支持省份和城市级别的访问控制
 - 🧠 IP 获取：优先使用 Caddy 的 `ClientIPVarKey`（需配置 `trusted_proxies`），回退到 `RemoteAddr`
 - 🔄 自动更新 ip2region 数据库（默认每 24h 检查）
-- 🗄️ 查询结果缓存（默认启用：TTL 5m，容量 10000；可在 Caddyfile 用 `cache off` 关闭）
+- 🗄️ 可选的查询结果缓存（默认关闭）
 - 🎯 精确的地理位置识别
 
 ## 使用示例
@@ -66,8 +67,7 @@ china.example.com {
     geocn {
         interval 24h          # 数据库更新检查间隔
         timeout 30s           # 下载超时
-        cache ttl 10m size 20000  # 缓存配置
-        # cache off           # 关闭缓存
+        # cache ttl 10m size 20000  # 启用查询缓存（默认关闭）
         # source https://example.com/Country.mmdb  # 自定义数据源
     }
 
@@ -101,11 +101,11 @@ site2.example.com {
 
 ### 缓存与更新（GeoCN 和 GeoCity）
 
-- 默认缓存
-  - 开启：默认启用
-  - TTL：5m（`cache ttl 5m` 可调整）
-  - 容量：10000（`cache size 10000` 可调整）
-  - 关闭：Caddyfile 中使用 `cache off`，或 JSON 使用 `enable_cache: false`
+- 查询缓存
+  - 默认关闭。数据库已在内存中，缓存仅在少量 IP 反复访问时略有收益，IP 数量超过容量时反而更慢
+  - 启用：Caddyfile 中使用 `cache` 或 `cache ttl 5m size 10000`，JSON 中使用 `enable_cache: true`，或设置 `cache_ttl`、`cache_max_size` 任一项
+  - 启用后 TTL 默认为 5m，容量默认为 10000
+  - 已启用时可用 `cache off` 或 `enable_cache: false` 关闭
   - 成功查询但数据库无数据时，也缓存空结果并遵循相同 TTL；查询错误不缓存
   - 数据库更新成功后立即清空对应插件的查询缓存
 
@@ -113,11 +113,15 @@ site2.example.com {
   - 首次加载期间，使用该匹配器的请求会等待初始化完成。请求取消时结束等待，启动失败时向 Caddy 返回错误
   - 本地源须为普通文件，启动时直接读取。替换文件后需重启或强制重新加载配置。HTTP(S) 地址须包含主机名，指定端口时范围为 1–65535
   - HTTP 源按完整 URL 分开缓存。首次升级时，若下载失败且该类数据库尚无按 URL 保存的缓存，可临时使用校验通过的旧版缓存。迁移成功后再换源，下载失败时将停止回退到旧版缓存
+  - HTTP 下载支持 `HTTP_PROXY`、`HTTPS_PROXY` 和 `NO_PROXY` 环境变量
   - HTTP 下载通过数据库校验后才替换缓存。GeoCN 要求 MMDB 支持国家查询，GeoCity 要求 XDB 与对应的 IP 版本一致
-  - 每个 HTTP 数据库在同目录的 `<缓存文件名>.json` 中记录远端版本和上次成功检查时间。默认每 24 小时检查一次（`interval 24h` 可调整），重载后延续原有进度，已到期时在后台立即检查
-  - 检查时将 HEAD 响应与上次下载的 GET 响应比较，优先比较 `ETag`，其次比较 `Last-Modified`。版本变化、缺少可比较的版本信息或 HEAD 返回 405、501 时重新下载
-  - 定时检查失败时继续使用原库，经过一个 `interval` 再试。失败时间仅在进程内共享。重试时优先加载磁盘上已恢复的有效缓存，GeoCity 的 IPv4、IPv6 分别重试
+  - 启动时及每次后台检查后，按数据库类型保留当前进程正在使用的文件和最近下载的一份闲置缓存，方便切回旧源。GeoCity 的 IPv4 和 IPv6 分开保留。下载中断后残留超过一小时的临时文件也会一并清理
+  - 每个 HTTP 源默认每 24 小时完整下载一次（可用 `interval` 调整）。下载后按文件内容比较，相同则保留原文件、内存数据库和查询缓存，变化时才校验并替换
+  - 同目录的 `<缓存文件名>.json` 记录上次成功检查时间和本地文件信息。重载后延续原有进度，已到期时在后台立即检查
+  - 定时更新失败时继续使用原库，经过一个 `interval` 再试。尚未从该源取得可用数据库时，1 分钟后开始重试，间隔逐次加倍，最长为 `interval`。失败时间仅在进程内共享。后台也会加载磁盘上已恢复的有效缓存，GeoCity 的 IPv4、IPv6 分别重试
   - 热重载时，旧请求仍可查询内存数据库。使用同一缓存文件的新旧实例共享正在进行的检查和下载，最后一个实例退出时才取消任务
+
+同一份 Caddyfile 中，`geocn` 和 `geocity` 全局配置各只能声明一次，重复声明会报错。
 
 Caddyfile 中的 `interval`、`timeout`、`cache ttl` 和 `cache size` 必须为正值，容量为整数。`cache off` 需单独使用。JSON 配置中，以上字段省略或为零时采用默认值，负值会导致校验失败。
 
@@ -136,8 +140,7 @@ city.example.com {
     @allowed {
         geocity {
             regions "北京" "上海"
-            # 在整个 region 字符串中搜索
-            # 例如 "中国|0|北京|北京市|联通" 会匹配 "北京"
+            # 省市字段包含“北京”或“上海”即可命中
         }
     }
 
@@ -171,19 +174,20 @@ province.example.com {
 ## GeoCity 说明
 
 - 双栈：支持 IPv4 与 IPv6，自动按 IP 版本选择对应数据库
-- 启动时分别校验 IPv4 和 IPv6 数据库。缓存缺失或校验失败时从对应数据源恢复。任一库可用即可启动，未加载成功的 HTTP 源会在下一次更新时重试
+- 配置校验要求每个本地源都指向已存在的普通文件。校验通过后，启动时分别加载 IPv4 和 IPv6 数据库，任一库加载成功即可启动。HTTP 缓存缺失或损坏时从对应源恢复，失败后按上述间隔在后台重试
 - 数据源：支持 HTTP URL 或本地文件（分别配置 v4/v6 源）
 - 更新：IPv4 和 IPv6 独立检查各自的 HTTP 源，沿用上述缓存与更新策略
-- 缓存：默认启用（TTL 5m，容量 10000），可 `cache off` 关闭
+- 缓存：默认关闭，可用 `cache` 启用
 - IP 获取：优先使用 Caddy 的 `ClientIPVarKey`（需配置 `trusted_proxies`），回退到 `RemoteAddr`
 
 配置项：
 - `regions`：地区关键词列表，多个关键词为 OR 关系；用 `+` 连接表示 AND（如 `"河北+联通"` 表示同时包含河北和联通）。每个关键词至少包含一个有效片段，`""` 和 `"++"` 会导致校验失败，`"+河北++联通+"` 仍然有效
+- 省市名称支持部分匹配。带有 `|CN` 后缀的记录支持精确匹配国家代码 `CN`。运营商和机构按全名或去掉“中国”的简称匹配，例如 `联通` 可匹配 `中国联通`。机构名中含有“北京”时，仅凭该名称无法命中 `北京`
 - `ipv4_source`：IPv4 数据库源（HTTP URL 或本地文件）
 - `ipv6_source`：IPv6 数据库源（HTTP URL 或本地文件）
 - `interval`：更新检查间隔（默认 `24h`，仅对 HTTP 源生效）
-- `timeout`：下载/检查超时（默认 `30s`）
-- `cache`：默认启用；可配置 `cache ttl <duration>`、`cache size <number>`
+- `timeout`：单次下载的总超时（GeoCN 默认 `30s`，GeoCity 默认 `5m`）
+- `cache`：默认关闭；可配置 `cache ttl <duration>`、`cache size <number>`
 
 更多配置示例：
 
@@ -195,12 +199,10 @@ geocity {
 
     # 更新（仅 HTTP 源）与超时
     interval 24h
-    timeout 30s
+    timeout 5m
 
-    # 缓存（默认启用）
-    cache ttl 10m size 20000
-    # 关闭缓存：
-    # cache off
+    # 启用查询缓存（默认关闭）
+    # cache ttl 10m size 20000
 }
 ```
 

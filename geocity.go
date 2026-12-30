@@ -107,8 +107,9 @@ func (app *GeoCityApp) Provision(ctx caddy.Context) error {
 	app.lock = new(sync.RWMutex)
 	app.logger = ctx.Logger()
 
+	// IPv6 库约 37 MB，总超时需给较慢的网络留出传输时间。
 	if app.Timeout == 0 {
-		app.Timeout = caddy.Duration(30 * time.Second)
+		app.Timeout = caddy.Duration(5 * time.Minute)
 	}
 	app.httpClient = newHTTPClient(time.Duration(app.Timeout))
 
@@ -123,18 +124,8 @@ func (app *GeoCityApp) Provision(ctx caddy.Context) error {
 		app.Interval = caddy.Duration(24 * time.Hour)
 	}
 
-	if app.EnableCache == nil {
-		enableCache := true
-		app.EnableCache = &enableCache
-	}
-
+	app.EnableCache = cacheEnabled(app.EnableCache, &app.CacheTTL, &app.CacheMaxSize)
 	if *app.EnableCache {
-		if app.CacheMaxSize == 0 {
-			app.CacheMaxSize = 10000
-		}
-		if app.CacheTTL == 0 {
-			app.CacheTTL = caddy.Duration(5 * time.Minute)
-		}
 		app.logger.Info("City cache enabled",
 			zap.Duration("ttl", time.Duration(app.CacheTTL)),
 			zap.Int("max_size", app.CacheMaxSize))
@@ -175,11 +166,16 @@ func (app *GeoCityApp) Start() (err error) {
 		{app.IPv4Source, app.localIPv4File, xdb.IPv4, &app.searcherIPv4},
 		{app.IPv6Source, app.localIPv6File, xdb.IPv6, &app.searcherIPv6},
 	}
+	// 并行加载，避免一个慢源推迟另一个库。两者各自写入独立的查询器和文件信息。
+	var loading sync.WaitGroup
 	for _, db := range databases {
-		if err := app.loadDatabase(db.source, db.file, db.version, db.searcher); err != nil {
-			app.logger.Warn("failed to load "+db.version.Name+" database", zap.String("file", db.file), zap.Error(err))
-		}
+		loading.Go(func() {
+			if err := app.loadDatabase(db.source, db.file, db.version, db.searcher); err != nil {
+				app.logger.Warn("failed to load "+db.version.Name+" database", zap.String("file", db.file), zap.Error(err))
+			}
+		})
 	}
+	loading.Wait()
 
 	if app.searcherIPv4 == nil && app.searcherIPv6 == nil {
 		return fmt.Errorf("failed to load any IP database (neither IPv4 nor IPv6)")
@@ -193,7 +189,7 @@ func (app *GeoCityApp) Start() (err error) {
 		if isHTTPSource(db.source) {
 			file := app.database(db.file, db.version, db.searcher)
 			app.updates.watch(file, time.Duration(app.Interval), func(ctx context.Context) error {
-				return app.tryUpdateSource(ctx, db.source, db.file, db.version, db.searcher)
+				return app.updateDatabase(ctx, db.source, db.file, db.version, db.searcher)
 			}, app.logger)
 		}
 	}
@@ -249,12 +245,14 @@ func validateXDB(version *xdb.Version, data []byte) error {
 	if first < dataStart || last < first || last > len(data)-step || (last-first)%step != 0 {
 		return fmt.Errorf("invalid xdb segment range %d..%d", first, last)
 	}
+	indexed := false
 	for pos := xdb.HeaderInfoLength; pos < dataStart; pos += xdb.VectorIndexSize {
 		start := int(binary.LittleEndian.Uint32(data[pos:]))
 		end := int(binary.LittleEndian.Uint32(data[pos+4:]))
 		if start == 0 && end == 0 {
 			continue
 		}
+		indexed = true
 		// 上游生成的最后一个向量允许结束指针指向最后一条记录之后。
 		if pos == dataStart-xdb.VectorIndexSize && end == last+step && end == len(data) {
 			end = last
@@ -262,6 +260,10 @@ func validateXDB(version *xdb.Version, data []byte) error {
 		if start < first || end < start || end > last || (start-first)%step != 0 || (end-first)%step != 0 {
 			return fmt.Errorf("invalid xdb vector at offset %d", pos)
 		}
+	}
+	// 空索引的结构合法，但所有查询都会落空，不能让它替换可用的数据库。
+	if !indexed {
+		return fmt.Errorf("xdb vector index is empty")
 	}
 	// 每条段索引的末尾是地区数据长度（2 字节）和偏移（4 字节）。
 	for pos := first; pos <= last; pos += step {
@@ -319,9 +321,13 @@ func (app *GeoCityApp) replaceSearcher(searcher **xdb.Searcher, next *xdb.Search
 }
 
 func (app *GeoCityApp) updateDatabase(ctx context.Context, source, localFile string, version *xdb.Version, searcher **xdb.Searcher) error {
-	path, remote, err := downloadToTemp(ctx, app.httpClient, source, localFile)
+	db := app.database(localFile, version, searcher)
+	path, err := db.downloadToTemp(ctx, app.httpClient, source)
 	if err != nil {
 		return fmt.Errorf("download %s database failed: %w", version.Name, err)
+	}
+	if path == "" {
+		return nil
 	}
 	defer os.Remove(path)
 
@@ -334,22 +340,10 @@ func (app *GeoCityApp) updateDatabase(ctx context.Context, source, localFile str
 		return fmt.Errorf("replace %s database file failed: %w", version.Name, err)
 	}
 
-	recordDownload(localFile, remote, app.loadedFile(version), app.logger)
+	recordDownload(localFile, db.loaded, app.logger)
 	app.replaceSearcher(searcher, s)
 	app.logger.Info(version.Name+" database updated successfully", zap.String("file", localFile))
 	return nil
-}
-
-func (app *GeoCityApp) tryUpdateSource(ctx context.Context, source, localFile string, version *xdb.Version, searcher **xdb.Searcher) error {
-	if !isHTTPSource(source) {
-		return nil
-	}
-	db := app.database(localFile, version, searcher)
-	needed, err := db.needsUpdate(ctx, app.httpClient, source)
-	if err != nil || !needed {
-		return err
-	}
-	return app.updateDatabase(ctx, source, localFile, version, searcher)
 }
 
 func (app *GeoCityApp) lookupRegion(host string) string {
@@ -469,10 +463,21 @@ func (g *GeoCity) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 // A keyword containing "+" requires all parts to be present (AND logic).
 // Multiple keywords are OR'd together.
 func (g *GeoCity) matchRegion(region string) bool {
+	// 新版 XDB 以“运营商|CN”结尾，旧版以运营商结尾。
+	// 机构名称中的地名不代表 IP 所在地，运营商只匹配全名或去掉“中国”的简称。
+	location, hasCN := strings.CutSuffix(region, "|CN")
+	var provider string
+	if i := strings.LastIndexByte(location, '|'); i >= 0 {
+		location, provider = location[:i], location[i+1:]
+	}
+	shortName := strings.TrimPrefix(provider, "中国")
 	for _, parts := range g.allKeywords {
 		allMatch := len(parts) > 0
 		for _, part := range parts {
-			if !strings.Contains(region, part) {
+			if hasCN && part == "CN" {
+				continue
+			}
+			if !strings.Contains(location, part) && part != provider && part != shortName {
 				allMatch = false
 				break
 			}
@@ -522,14 +527,17 @@ func (g *GeoCity) MatchWithError(r *http.Request) (bool, error) {
 //	{
 //	    geocity {
 //	        interval 24h
-//	        timeout 30s
+//	        timeout 5m
 //	        ipv4_source <url_or_path>
 //	        ipv6_source <url_or_path>
 //	        cache ttl 5m size 10000
-//	        # or: cache off
+//	        # or: cache off (default)
 //	    }
 //	}
-func parseGeoCityAppCaddyfile(d *caddyfile.Dispenser, _ any) (any, error) {
+func parseGeoCityAppCaddyfile(d *caddyfile.Dispenser, existing any) (any, error) {
+	if existing != nil {
+		return nil, d.Err("duplicate geocity global option")
+	}
 	app := new(GeoCityApp)
 
 	for d.Next() {

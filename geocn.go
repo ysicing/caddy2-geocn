@@ -105,7 +105,7 @@ func (app *GeoCNApp) Start() (err error) {
 		app.updates.wg.Go(func() { app.cache.Cleanup(app.updates.ctx) })
 	}
 	if isHTTPSource(app.Source) {
-		app.updates.watch(app.database(), time.Duration(app.Interval), app.tryUpdate, app.logger)
+		app.updates.watch(app.database(), time.Duration(app.Interval), app.updateGeoFile, app.logger)
 	}
 	return nil
 }
@@ -130,18 +130,8 @@ func (app *GeoCNApp) Provision(ctx caddy.Context) error {
 	}
 	app.httpClient = newHTTPClient(time.Duration(app.Timeout))
 
-	if app.EnableCache == nil {
-		enableCache := true
-		app.EnableCache = &enableCache
-	}
-
+	app.EnableCache = cacheEnabled(app.EnableCache, &app.CacheTTL, &app.CacheMaxSize)
 	if *app.EnableCache {
-		if app.CacheMaxSize == 0 {
-			app.CacheMaxSize = 10000
-		}
-		if app.CacheTTL == 0 {
-			app.CacheTTL = caddy.Duration(5 * time.Minute)
-		}
 		app.logger.Info("IP cache enabled",
 			zap.Duration("ttl", time.Duration(app.CacheTTL)),
 			zap.Int("max_size", app.CacheMaxSize))
@@ -210,17 +200,13 @@ func (app *GeoCNApp) replaceReader(reader *geoip2.Reader) {
 	}
 }
 
-func (app *GeoCNApp) checkNeedUpdate(ctx context.Context) (bool, error) {
-	if !isHTTPSource(app.Source) {
-		return false, nil
-	}
-	return app.database().needsUpdate(ctx, app.httpClient, app.Source)
-}
-
 func (app *GeoCNApp) updateGeoFile(ctx context.Context) error {
-	path, remote, err := downloadToTemp(ctx, app.httpClient, app.Source, app.localFile)
+	path, err := app.database().downloadToTemp(ctx, app.httpClient, app.Source)
 	if err != nil {
 		return fmt.Errorf("download GeoIP database: %w", err)
+	}
+	if path == "" {
+		return nil
 	}
 	defer os.Remove(path)
 
@@ -233,18 +219,10 @@ func (app *GeoCNApp) updateGeoFile(ctx context.Context) error {
 		return fmt.Errorf("replace database file failed: %w", err)
 	}
 
-	recordDownload(app.localFile, remote, &app.loaded, app.logger)
+	recordDownload(app.localFile, &app.loaded, app.logger)
 	app.replaceReader(reader)
 	app.logger.Info("GeoIP database updated successfully", zap.String("file", app.localFile))
 	return nil
-}
-
-func (app *GeoCNApp) tryUpdate(ctx context.Context) error {
-	needed, err := app.checkNeedUpdate(ctx)
-	if err != nil || !needed {
-		return err
-	}
-	return app.updateGeoFile(ctx)
 }
 
 // Validate implements caddy.Validator.
@@ -262,27 +240,31 @@ func (app *GeoCNApp) Cleanup() error {
 	return app.Stop()
 }
 
-func (app *GeoCNApp) lookupCountry(host string) string {
+func (app *GeoCNApp) lookupCountry(host string) (string, error) {
 	nip, err := netip.ParseAddr(host)
 	if err != nil || !nip.IsValid() || checkPrivateAddr(nip) {
-		return ""
+		return "", nil
 	}
 
 	if app.cache != nil {
 		if country, found := app.cache.Get(host); found {
-			return country
+			return country, nil
 		}
 	}
 
 	app.lock.RLock()
 	defer app.lock.RUnlock()
 	if app.dbReader == nil {
-		return ""
+		return "", fmt.Errorf("GeoIP database not loaded")
+	}
+	// 纯 IPv4 库没有 IPv6 覆盖，映射地址仍应按 IPv4 查询。
+	nip = nip.Unmap()
+	if nip.Is6() && app.dbReader.Metadata().IPVersion == 4 {
+		return "", nil
 	}
 	record, err := app.dbReader.Country(nip)
-
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("lookup country: %w", err)
 	}
 
 	var country string
@@ -294,7 +276,7 @@ func (app *GeoCNApp) lookupCountry(host string) string {
 		app.cache.Set(host, country)
 	}
 
-	return country
+	return country, nil
 }
 
 func (m *GeoCN) Provision(ctx caddy.Context) error {
@@ -345,7 +327,10 @@ func (m *GeoCN) MatchWithError(r *http.Request) (bool, error) {
 		return false, nil
 	}
 
-	country := m.app.lookupCountry(host)
+	country, err := m.app.lookupCountry(host)
+	if err != nil {
+		return false, err
+	}
 	matched := country == "CN"
 
 	if ce := m.logger.Check(zap.DebugLevel, "geocn match result"); ce != nil {
@@ -366,10 +351,13 @@ func (m *GeoCN) MatchWithError(r *http.Request) (bool, error) {
 //	        timeout 30s
 //	        source https://example.com/Country.mmdb
 //	        cache ttl 5m size 10000
-//	        # or: cache off
+//	        # or: cache off (default)
 //	    }
 //	}
-func parseGeoCNAppCaddyfile(d *caddyfile.Dispenser, _ any) (any, error) {
+func parseGeoCNAppCaddyfile(d *caddyfile.Dispenser, existing any) (any, error) {
+	if existing != nil {
+		return nil, d.Err("duplicate geocn global option")
+	}
 	app := new(GeoCNApp)
 
 	for d.Next() {
