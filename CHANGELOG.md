@@ -5,13 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v1.8.4] - 2026-12-30
 
 ### Changed
 - GeoCN 和 GeoCity 的查询缓存改为默认关闭，已显式配置缓存的站点不受影响
 - GeoCity 默认下载超时由 30s 调整为 5m，IPv4 和 IPv6 数据库并行加载
 
 ### Fixed
+- 修复数据库缓存损坏后无法恢复，以及热重载期间更新和查询不一致的问题
+- HTTP 数据库按完整 URL 分开缓存，更新时按文件内容判断是否变化
+- 地区规则不再因运营商或机构名称中含有地名而误命中
 - 尚无可用数据库时从 1 分钟开始退避重试，不再等待完整的更新间隔
 - 重载时若刚等到一次失败的下载，不再重复下载
 - 清理中断下载残留的临时文件
